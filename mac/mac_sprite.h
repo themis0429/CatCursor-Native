@@ -14,16 +14,33 @@
 
 namespace catmac {
 
-// Primary display height in AppKit points (used to convert CoreGraphics top-left <-> AppKit bottom-left).
-inline double primaryScreenHeight() {
+// Cached primary display height in AppKit points (avoids allocating [NSScreen screens] 4-8x per 120Hz frame).
+inline double& cachedPrimaryScreenHeight() {
+    static double h = 0.0;
+    return h;
+}
+
+inline double refreshPrimaryScreenHeight() {
     NSArray<NSScreen*>* screens = [NSScreen screens];
-    if (!screens || screens.count == 0) return 1080.0;
+    if (!screens || screens.count == 0) {
+        cachedPrimaryScreenHeight() = 1080.0;
+        return 1080.0;
+    }
     for (NSScreen* s in screens) {
         if (std::fabs(s.frame.origin.x) < 0.5 && std::fabs(s.frame.origin.y) < 0.5) {
-            return static_cast<double>(s.frame.size.height);
+            double h = static_cast<double>(s.frame.size.height);
+            cachedPrimaryScreenHeight() = h;
+            return h;
         }
     }
-    return static_cast<double>(screens[0].frame.size.height);
+    double h = static_cast<double>(screens[0].frame.size.height);
+    cachedPrimaryScreenHeight() = h;
+    return h;
+}
+
+inline double primaryScreenHeight() {
+    double h = cachedPrimaryScreenHeight();
+    return (h > 0.0) ? h : refreshPrimaryScreenHeight();
 }
 
 inline NSRect cgToAppKitRect(double cgX, double cgY, double dipW, double dipH) {

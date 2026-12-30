@@ -283,7 +283,7 @@ inline MonitorMetrics queryMonitorForCgPoint(double cgX, double cgY) {
     @autoreleasepool {
         NSArray<NSScreen*>* screens = [NSScreen screens];
         if (!screens || screens.count == 0) return m;
-        double ph = primaryScreenHeight();
+        double ph = refreshPrimaryScreenHeight();
         NSScreen* chosen = screens[0];
         double bestDistSq = 1e30;
 

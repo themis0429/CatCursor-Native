@@ -124,6 +124,7 @@ public:
     }
 
     void invalidate() { lastSeed_ = -999999; }
+    void prewarm() { ensureSignatures(); }
 
 private:
     struct Sig {
@@ -149,18 +150,40 @@ private:
 
     static uint64_t hashCursorImage(NSCursor* c) {
         if (!c || !c.image) return 0;
-        NSData* tiff = c.image.TIFFRepresentation;
-        if (!tiff || tiff.length == 0) return 0;
-        const auto* bytes = static_cast<const uint8_t*>(tiff.bytes);
-        NSUInteger len = tiff.length;
-        // Sample up to 64 KB strided for O(1) bounded speed even on multi-rep 5x Retina cursor TIFFs
-        NSUInteger step = std::max<NSUInteger>(1, len / 16384);
-        uint64_t h = 1469598103934665603ULL ^ static_cast<uint64_t>(len);
-        for (NSUInteger i = 0; i < len; i += step) {
+        NSImage* img = c.image;
+        // Fast direct 16x16 bitmap hash (~15 us, zero multi-rep TIFFRepresentation encoding stall!)
+        constexpr int S = 16;
+        uint32_t buf[S * S]{};
+        static CGColorSpaceRef sRgb = CGColorSpaceCreateDeviceRGB();
+        CGBitmapInfo bi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                          static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
+        CGContextRef ctx = CGBitmapContextCreate(buf, S, S, 8, S * 4, sRgb, bi);
+        if (!ctx) return 0;
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+        CGImageRef cg = [img CGImageForProposedRect:nullptr context:nil hints:nil];
+        if (cg) {
+            CGContextDrawImage(ctx, CGRectMake(0, 0, S, S), cg);
+        } else {
+            NSGraphicsContext* prev = [NSGraphicsContext currentContext];
+            NSGraphicsContext* ngc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
+            if (ngc) {
+                [NSGraphicsContext setCurrentContext:ngc];
+                [img drawInRect:NSMakeRect(0, 0, S, S)
+                       fromRect:NSZeroRect
+                      operation:NSCompositingOperationCopy
+                       fraction:1.0];
+                [NSGraphicsContext setCurrentContext:prev];
+            }
+        }
+        CGContextRelease(ctx);
+
+        uint64_t h = 1469598103934665603ULL;
+        const auto* bytes = reinterpret_cast<const uint8_t*>(buf);
+        for (size_t i = 0; i < sizeof(buf); ++i) {
             h ^= bytes[i];
             h *= 1099511628211ULL;
         }
-        return h;
+        return h ? h : 1ULL;
     }
 
     static Sig makeFullSig(NSCursor* c) {
@@ -294,6 +317,43 @@ public:
         excludeCapture_ = excludeCapture;
         overlay_.create(CGWindowLevelForKey(kCGCursorWindowLevelKey));
         overlay_.setExcludeFromCapture(excludeCapture);
+        classifier_.prewarm();
+    }
+
+    // Pre-rasterizes cursor bank upfront (~3-4ms once, <0.5MB) so rapid mouse whips NEVER stall the main thread.
+    void prewarm(cat::CursorStyle style, double backingScale) {
+        if (style == cat::CursorStyle::SystemNative || !colorSpace_) return;
+        double scale = (backingScale >= 1.5) ? 2.0 : 1.0;
+        if (std::fabs(scale - cachedScale_) > 0.01) {
+            cleanupCache();
+            cachedScale_ = scale;
+        }
+        if (style == cat::CursorStyle::LaserDot) {
+            if (!laserImg_) {
+                laserImg_ = rasterizeCursor(scale, [&](cat::Canvas2D& c, double sc) {
+                    cat::LaserCursor::drawLaserDot(c, PAD_OFFSET * sc, PAD_OFFSET * sc, sc);
+                });
+            }
+        } else if (style == cat::CursorStyle::Dot) {
+            if (!dotImg_) {
+                dotImg_ = rasterizeCursor(scale, [&](cat::Canvas2D& c, double sc) {
+                    cat::LaserCursor::drawDot(c, PAD_OFFSET * sc, PAD_OFFSET * sc, sc);
+                });
+            }
+        } else {
+            for (int qy = -cat::LaserCursor::QY_HALF; qy <= cat::LaserCursor::QY_HALF; ++qy) {
+                for (int qx = -cat::LaserCursor::QX_HALF; qx <= cat::LaserCursor::QX_HALF; ++qx) {
+                    int idx = (qy + cat::LaserCursor::QY_HALF) * cat::LaserCursor::QX_CNT + (qx + cat::LaserCursor::QX_HALF);
+                    if (!wandBank_[idx]) {
+                        double bx = static_cast<double>(qx) / cat::LaserCursor::QX_HALF;
+                        double by = static_cast<double>(qy) / cat::LaserCursor::QY_HALF;
+                        wandBank_[idx] = rasterizeCursor(scale, [&](cat::Canvas2D& c, double sc) {
+                            cat::LaserCursor::drawCatnipWand(c, PAD_OFFSET * sc, PAD_OFFSET * sc, sc, bx, by);
+                        });
+                    }
+                }
+            }
+        }
     }
 
     void shutdown() {

@@ -17,6 +17,90 @@ enum class CatCoat {
     Jianzhou = 3
 };
 
+// Compact 16-byte-aligned GPU scene structures shared bit-for-bit with mac/cat_shader.metal.
+// Pure C++20 POD (zero Apple/Metal headers) so Windows builds stay untouched.
+struct alignas(16) MetalCapsule {
+    float a[4]; // xyz = world start, w = r1
+    float b[4]; // xyz = world end,   w = r2
+};
+
+struct alignas(16) MetalFoot {
+    float center[4]; // xyz = foot ellipsoid center, w = padTilt (>=0 enabled, <0 hidden/tucked)
+    float side[4];   // xyz = unit sideW axis,  w = rx
+    float sole[4];   // xyz = unit soleW axis,  w = ry
+    float fwd[4];    // xyz = unit fwdW axis,   w = rz
+};
+
+struct alignas(16) CatMetalScene {
+    // 1) Viewport & rig-space mapping
+    float viewport[4];       // (physW, physH, backingScale, rigScale)
+    float origin[4];         // (rigOriginX_dip, rigOriginY_dip, rootY, shadowAlpha)
+
+    // 2) Tight bounds for O(1) quad culling & hierarchical SDF skip
+    float catBounds2D[4];    // (minSx, minSy, maxSx, maxSy) in rig local space (includes outline)
+    float shadowBounds2D[4]; // (minSx, minSy, maxSx, maxSy) in rig local space
+    float sceneAabbMin[4];   // (minX, minY, minZ, minRaySz)
+    float sceneAabbMax[4];   // (maxX, maxY, maxZ, maxRaySz)
+    float headBound[4];      // (cx, cy, cz, r)
+    float tailBound[4];      // (cx, cy, cz, r)
+    float bodyBound[4];      // (cx, cy, cz, r)
+
+    // 3) Skull ellipsoid + exact inverse 3x3 transform (world -> unit skull sphere)
+    float headCenter[4];     // (head.x, head.y, head.z, HEAD_SCALE)
+    float invSkull0[4];      // row 0, w = earMelt
+    float invSkull1[4];      // row 1, w = 0
+    float invSkull2[4];      // row 2, w = 0
+
+    // 4) Torso ellipsoid frame + spine Bezier + root orientation
+    float bodyCenter[4];     // (cx, cy, cz, legMeltK)
+    float invBody0[4];       // row 0, w = 0
+    float invBody1[4];       // row 1, w = 0
+    float invBody2[4];       // row 2, w = 0
+    float spinePelvis[4];    // (pelvis.xyz, rPelvis)
+    float spineMid[4];       // (mid.xyz,    rMid)
+    float spineChest[4];     // (chest.xyz,  rChest)
+    float spineBack[4];      // (back.xyz,   rig.up)
+    float rootRight[4];      // (F.dir(1,0,0).xyz, loafE)
+    float rootFwd[4];        // (F.dir(0,0,1).xyz, squash)
+
+    // 5) Root, shadow, and flags
+    float rootPos[4];        // (root.x, root.y, root.z, outlineIso)
+    float shadowParams[4];   // (shadowAlpha, shadowScale, spinnerVis, bodyCapCount)
+    uint32_t flags[4];       // [0]=coat, [1]=bitmask(1:outline|2:shadow|4:rim|8:pawPads), [2]=ssaaEnable, [3]=0
+
+    // 6) Face expression & loading spinner
+    float eyeParams0[4];     // (open, lookX, lookY, happy)
+    float eyeParams1[4];     // (dizzy, eyesPhase, mouthOpen, spinnerAlpha)
+    float spinnerParams[4];  // (spinnerPhase, headFacingZ, eyeMinW, 0)
+
+    // 7) Coat palette (sRGB 0..1)
+    float colFur[4];         // primary fur color
+    float colSecondary[4];   // orange stripe / calico orange / jianzhou tabby base
+    float colTertiary[4];    // calico charcoal / jianzhou dark stripe
+    float colRim[4];         // rim highlight tint
+    float colEye[4];         // eye ring color (w = hasPupil)
+    float colLid[4];         // closed lid / dizzy color
+    float colPupil[4];       // pupil fill
+    float colMouth[4];       // open mouth interior
+    float colPad[4];         // paw pad pink (w = needSoftEdge)
+    float colSticker[4];     // white sticker outline (#F6F6F3)
+    float colSpin0[4];       // spinner head color
+    float colSpin1[4];       // spinner tail color
+
+    // 8) 4 feet ellipsoids + 40 tapered capsules
+    //    capsules[ 0.. 7]: torso (4) + neck (2) + optional loaf belly (2)
+    //    capsules[ 8..19]: 4 legs x 3 segments
+    //    capsules[20..31]: 12 tail segments
+    //    capsules[32..39]: left ear (4) + right ear (4)
+    MetalFoot feet[4];
+    MetalCapsule capsules[40];
+};
+
+static_assert(sizeof(MetalCapsule) == 32, "MetalCapsule layout mismatch");
+static_assert(sizeof(MetalFoot) == 64, "MetalFoot layout mismatch");
+static_assert(sizeof(CatMetalScene) == 2192, "CatMetalScene layout mismatch");
+static_assert(sizeof(CatMetalScene) <= 4096, "CatMetalScene must fit within Metal setFragmentBytes 4KB limit");
+
 // Exact port of CatRig from Resources/cat.js (3D IK + metaball SDF + marching squares
 // + shadow + orange tabby stripes + face decals + rim highlights + all FX).
 // Uses persistent scratch buffers so steady-state frame rendering does ZERO heap allocations.
@@ -167,7 +251,7 @@ public:
         ctx.restore();
     }
 
-private:
+    // ---- Public Rig Data Types, Pose Solver & Hybrid/Metal Packing ----
     struct Vec3 {
         double x = 0, y = 0, z = 0;
     };
@@ -554,6 +638,404 @@ private:
         return res;
     }
 
+    static bool hasBackFx(const CatPose& Q) {
+        const auto& f = Q.fx;
+        return (f.purr > 0.01 || f.stars > 0.01 || f.impactL > 0.01 || f.impactR > 0.01);
+    }
+
+    static bool hasFrontFx(const CatPose& Q, double clipNoteAlpha) {
+        const auto& f = Q.fx;
+        return (f.zzz > 0.01 || f.hearts > 0.01 || f.stars > 0.01 ||
+                f.impactL > 0.01 || f.impactR > 0.01 || f.meow > 0.01 ||
+                clipNoteAlpha > 0.01);
+    }
+
+    // Reuses the exact Canvas2D FX & clipNote rendering for Metal's lazy 2D overlay layers.
+    void drawOverlayLayer(Canvas2D& ctx, const CatPose& Q, const SolvedRig& rig,
+                          const DrawOpts& opts, bool backLayer) const {
+        double J = opts.scale;
+        ctx.save();
+        ctx.translate(opts.x, opts.y);
+        ctx.scale(J, J);
+        if (backLayer) {
+            if (opts.fx) drawFx(ctx, Q, rig, -1, false, nullptr);
+        } else {
+            if (opts.clipNoteAlpha > 0.01) {
+                drawClipNote(ctx, rig, Q, opts.clipNoteAlpha, opts.clipNoteToss);
+            }
+            if (opts.fx) {
+                double localView[4];
+                if (opts.hasView) {
+                    localView[0] = (opts.view[0] - opts.x) / J;
+                    localView[1] = (opts.view[1] - opts.y) / J;
+                    localView[2] = (opts.view[2] - opts.x) / J;
+                    localView[3] = (opts.view[3] - opts.y) / J;
+                }
+                drawFx(ctx, Q, rig, +1, opts.hasView, opts.hasView ? localView : nullptr);
+            }
+        }
+        ctx.restore();
+    }
+
+    // Packs SolvedRig + CatPose + DrawOpts into a compact 2.14 KB GPU scene struct (zero allocations).
+    static CatMetalScene packMetalScene(const SolvedRig& rig, const CatPose& Q, const DrawOpts& opts,
+                                        int physW, int physH, double backingScale,
+                                        double idealX, double idealY, bool enableSsaa = true) {
+        CatMetalScene sc{};
+        const CoatPalette& pal = (opts.coat == CatCoat::Orange)   ? ORANGE_PAL
+                               : (opts.coat == CatCoat::Calico)   ? CALICO_PAL
+                               : (opts.coat == CatCoat::Jianzhou) ? JIANZHOU_PAL
+                                                                  : BLACK_PAL;
+
+        auto setF4 = [](float dst[4], double x, double y, double z, double w) {
+            dst[0] = static_cast<float>(x);
+            dst[1] = static_cast<float>(y);
+            dst[2] = static_cast<float>(z);
+            dst[3] = static_cast<float>(w);
+        };
+        auto setRgba = [](float dst[4], RGBA c, double w = 1.0) {
+            dst[0] = static_cast<float>(c.r) / 255.0f;
+            dst[1] = static_cast<float>(c.g) / 255.0f;
+            dst[2] = static_cast<float>(c.b) / 255.0f;
+            dst[3] = static_cast<float>(w);
+        };
+        auto invert3x3 = [](Vec3 a0, Vec3 a1, Vec3 a2, Vec3& r0, Vec3& r1, Vec3& r2) {
+            Vec3 c12 = cross(a1, a2);
+            Vec3 c20 = cross(a2, a0);
+            Vec3 c01 = cross(a0, a1);
+            double det = dot(a0, c12);
+            if (std::fabs(det) < 1e-8) det = (det < 0.0 ? -1e-8 : 1e-8);
+            double invDet = 1.0 / det;
+            r0 = {c12.x * invDet, c12.y * invDet, c12.z * invDet};
+            r1 = {c20.x * invDet, c20.y * invDet, c20.z * invDet};
+            r2 = {c01.x * invDet, c01.y * invDet, c01.z * invDet};
+        };
+
+        // 1) Viewport & rig-local origin inside the sprite panel
+        double rigScale = std::max(1e-4, opts.scale);
+        double G = rigScale * std::max(1.0, backingScale);
+        setF4(sc.viewport, static_cast<double>(physW), static_cast<double>(physH), backingScale, rigScale);
+        setF4(sc.origin, opts.x - idealX, opts.y - idealY, Q.root.y, clamp(Q.shadow.alpha, 0.0, 1.0));
+
+        // 2) Torso + neck + optional loaf-belly capsules [0..7]
+        const auto& J = rig.F;
+        double gUp = rig.up;
+        double floorY = Q.root.y;
+        double rSqScale = (2.0 * J.kx + J.sq) / 3.0;
+        double qA = clamp(std::pow(28.0 / std::max(rig.sl, 8.0), 0.25), 0.93, 1.13);
+        double rPel = mix(14.8, 19.0, gUp) * qA * rSqScale;
+        double rMid = mix(14.4, 19.0, gUp) * qA * rSqScale;
+        double rChs = mix(14.6, 16.4, gUp) * qA * rSqScale;
+        double rNck = mix(10.6, 12.6, gUp) * rSqScale;
+
+        auto setCap = [&](int idx, Vec3 p0, double r0, Vec3 p1, double r1) {
+            setF4(sc.capsules[idx].a, p0.x, p0.y, p0.z, r0);
+            setF4(sc.capsules[idx].b, p1.x, p1.y, p1.z, r1);
+        };
+
+        for (int s = 0; s < 4; ++s) {
+            double t0 = static_cast<double>(s) * 0.25;
+            double t1 = static_cast<double>(s + 1) * 0.25;
+            double rad0 = (1 - t0) * (1 - t0) * rPel + 2 * t0 * (1 - t0) * rMid + t0 * t0 * rChs;
+            double rad1 = (1 - t1) * (1 - t1) * rPel + 2 * t1 * (1 - t1) * rMid + t1 * t1 * rChs;
+            setCap(s, bez(rig.pelvis, rig.mid, rig.chest, t0), rad0,
+                      bez(rig.pelvis, rig.mid, rig.chest, t1), rad1);
+        }
+        for (int s = 0; s < 2; ++s) {
+            double t0 = static_cast<double>(s) * 0.5;
+            double t1 = static_cast<double>(s + 1) * 0.5;
+            double rad0 = mix(rChs, rNck, std::sqrt(t0));
+            double rad1 = mix(rChs, rNck, std::sqrt(t1));
+            setCap(4 + s, bez(rig.chest, rig.neckCtl, rig.head, t0), rad0,
+                          bez(rig.chest, rig.neckCtl, rig.head, t1), rad1);
+        }
+
+        double loafE = (1.0 - smooth(rig.pelvis.y - floorY, 17.0, 24.0)) *
+                       (1.0 - smooth(std::fabs(Q.root.roll), 0.2, 0.6));
+        int bodyCapCount = 6;
+        if (loafE > 0.02) {
+            // Two soft lower-flank loaf cushions joining front & rear paws along the floor
+            for (int sideIdx = 0; sideIdx < 2; ++sideIdx) {
+                const auto& fl = rig.legs[sideIdx];     // 0=FL, 1=FR
+                const auto& bl = rig.legs[2 + sideIdx]; // 2=BL, 3=BR
+                double liftF = std::max(0.0, fl.foot.y - floorY - 5.0);
+                double liftB = std::max(0.0, bl.foot.y - floorY - 5.0);
+                double shrink = 5.5 * (1.0 - loafE) + 0.7 * std::max(liftF, liftB);
+                double rLoaf = std::max(1.2, 6.4 - shrink);
+                Vec3 pf = lerpV(fl.foot, rig.chest, 0.22);
+                Vec3 pb = lerpV(bl.foot, rig.pelvis, 0.22);
+                setCap(6 + sideIdx, pf, rLoaf, pb, rLoaf);
+            }
+            bodyCapCount = 8;
+        } else {
+            setCap(6, rig.pelvis, 0.0, rig.pelvis, 0.0);
+            setCap(7, rig.pelvis, 0.0, rig.pelvis, 0.0);
+        }
+
+        // 3) 4 Legs (3 capsules each = [8..19]) + 4 Feet ellipsoids & paw-pad metadata
+        const Vec3 viewDir{0.0, SE, CE};
+        bool uprightBody = (J.vec({0.0, 1.0, 0.0}).y > 0.55);
+        for (int idx = 0; idx < 4; ++idx) {
+            const auto& lg = rig.legs[idx];
+            Vec3 aA = lerpV(lg.hip, lg.front ? rig.chest : rig.pelvis, 0.22);
+            Vec3 MA{lg.knee.x * 1.7 - (lg.hip.x + lg.paw.x) * 0.35,
+                    lg.knee.y * 1.7 - (lg.hip.y + lg.paw.y) * 0.35,
+                    lg.knee.z * 1.7 - (lg.hip.z + lg.paw.z) * 0.35};
+            double lr0 = (lg.front ? 7.4 : mix(8.6, 12.0, gUp)) * rSqScale;
+            double lr1 = (lg.front ? 6.4 : mix(7.2, 9.5, gUp)) * rSqScale;
+            double lr2 = 5.1 * rSqScale;
+            for (int s = 0; s < 3; ++s) {
+                double t0 = static_cast<double>(s) / 3.0;
+                double t1 = static_cast<double>(s + 1) / 3.0;
+                double rad0 = (1 - t0) * (1 - t0) * lr0 + 2 * t0 * (1 - t0) * lr1 + t0 * t0 * lr2;
+                double rad1 = (1 - t1) * (1 - t1) * lr0 + 2 * t1 * (1 - t1) * lr1 + t1 * t1 * lr2;
+                setCap(8 + idx * 3 + s, bez(aA, MA, lg.paw, t0), rad0,
+                                        bez(aA, MA, lg.paw, t1), rad1);
+            }
+
+            // Foot ellipsoid frame + paw pad suppression & high-lift palm tilt
+            Vec3 dA = nrm(cross({0.0, 1.0, 0.0}, lg.dir), {1.0, 0.0, 0.0});
+            Vec3 soleLocal = nrm(cross(dA, lg.dir), {0.0, -1.0, 0.0});
+            Vec3 rawFwd = J.vec(lg.dir);
+            Vec3 rawSide = J.vec(dA);
+            Vec3 rawSole = J.vec(soleLocal);
+            double fwdLen = std::max(0.25, vlen(rawFwd));
+            double sideLen = std::max(0.25, vlen(rawSide));
+            double soleLen = std::max(0.25, vlen(rawSole));
+            Vec3 fwdW = nrm(rawFwd, {0.0, 0.0, 1.0});
+            Vec3 sideW = nrm(rawSide, {1.0, 0.0, 0.0});
+            Vec3 soleW = nrm(rawSole, {0.0, -1.0, 0.0});
+
+            const auto& rawLeg = Q.leg(idx);
+            bool tuckedLoaf = (rawLeg.y < 2.0 && rawLeg.curl > 0.35 && uprightBody);
+            double padTilt = -1.0;
+            if (opts.showPawPads && !tuckedLoaf) {
+                double highLift = lg.front ? smooth(lg.foot.y - floorY, 11.0, 26.0) : 0.0;
+                padTilt = (highLift > 0.01 && dot(soleW, viewDir) < 0.45) ? (0.56 * highLift) : 0.0;
+            }
+            setF4(sc.feet[idx].center, lg.foot.x, lg.foot.y, lg.foot.z, padTilt);
+            setF4(sc.feet[idx].side,   sideW.x, sideW.y, sideW.z, 5.2 * sideLen);
+            setF4(sc.feet[idx].sole,   soleW.x, soleW.y, soleW.z, 4.5 * soleLen);
+            setF4(sc.feet[idx].fwd,    fwdW.x,  fwdW.y,  fwdW.z,  7.0 * fwdLen);
+        }
+
+        // 4) Tail 12 segments [20..31]
+        for (int i = 0; i < TAIL_N; ++i) {
+            setCap(20 + i, rig.tail[i], SolvedRig::tailR(i) * rSqScale,
+                           rig.tail[i + 1], SolvedRig::tailR(i + 1) * rSqScale);
+        }
+
+        // 5) Ears (4 capsules per ear: [32..35]=Left, [36..39]=Right)
+        double headAxisScale = (vlen(rig.hx) + vlen(rig.hy) + vlen(rig.hz)) / 3.0;
+        for (int ei = 0; ei < 2; ++ei) {
+            double side = (ei == 0) ? 1.0 : -1.0;
+            const auto& ear = (ei == 0) ? Q.earL : Q.earR;
+            auto evalSlice = [&](double TA, Vec3& outPos, Vec3& outSideVec, double& outTh, double& outExcess) {
+                EarSlice es = earSample(side, ear, TA);
+                outPos = rig.hp(es.x, es.y, es.z);
+                double ca = std::cos(es.a), sa = std::sin(es.a);
+                double cb = std::cos(es.b), sb = std::sin(es.b);
+                // Local X axis of ear slice transformed into world space (already scaled by HEAD_SCALE via rig.hx/hy/hz)
+                outSideVec = {
+                    rig.hx.x * cb + rig.hy.x * sb,
+                    rig.hx.y * cb + rig.hy.y * sb,
+                    rig.hx.z * cb + rig.hy.z * sb
+                };
+                (void)ca; (void)sa;
+                outTh = es.th * headAxisScale;
+                outExcess = std::max(0.0, es.hw - es.th);
+            };
+            Vec3 p0, s0, p1, s1, p2, s2;
+            double th0, ex0, th1, ex1, th2, ex2;
+            evalSlice(0.0,  p0, s0, th0, ex0);
+            evalSlice(9.0,  p1, s1, th1, ex1);
+            evalSlice(24.5, p2, s2, th2, ex2);
+
+            int baseIdx = 32 + ei * 4;
+            setCap(baseIdx + 0, p0, th0, p1, th1);
+            setCap(baseIdx + 1, p0, th0 * 0.90, add(p2, s2,  ex2), th2 * 0.95);
+            setCap(baseIdx + 2, p0, th0 * 0.90, add(p2, s2, -ex2), th2 * 0.95);
+            setCap(baseIdx + 3, p1, th1, p2, th2);
+        }
+
+        // 6) Skull ellipsoid & inverse 3x3 transform
+        Vec3 skA0{rig.hx.x * SKULL[0], rig.hx.y * SKULL[0], rig.hx.z * SKULL[0]};
+        Vec3 skA1{rig.hy.x * SKULL[1], rig.hy.y * SKULL[1], rig.hy.z * SKULL[1]};
+        Vec3 skA2{rig.hz.x * SKULL[2], rig.hz.y * SKULL[2], rig.hz.z * SKULL[2]};
+        Vec3 skInv0, skInv1, skInv2;
+        invert3x3(skA0, skA1, skA2, skInv0, skInv1, skInv2);
+        setF4(sc.headCenter, rig.head.x, rig.head.y, rig.head.z, HEAD_SCALE);
+        setF4(sc.invSkull0, skInv0.x, skInv0.y, skInv0.z, EAR_MELT);
+        setF4(sc.invSkull1, skInv1.x, skInv1.y, skInv1.z, 0.0);
+        setF4(sc.invSkull2, skInv2.x, skInv2.y, skInv2.z, 0.0);
+
+        // 7) Torso ellipsoid frame (matches drawPatchedCoat bodyEF) + spine Bezier + root frame
+        Vec3 spineVec = sub(rig.chest, rig.pelvis);
+        double halfLen = vlen(spineVec) * 0.5;
+        Vec3 bFwd = nrm(spineVec, {0.0, 0.0, 1.0});
+        Vec3 bUp = nrm(add(rig.back, bFwd, -dot(rig.back, bFwd)), {0.0, 1.0, 0.0});
+        Vec3 bRight = cross(bUp, bFwd);
+        double bodyR = mix(15.2, 19.2, gUp) * qA;
+        Vec3 bodyCenter = lerpV(rig.pelvis, rig.chest, 0.48);
+        Vec3 bA0{bRight.x * (bodyR + 1.4), bRight.y * (bodyR + 1.4), bRight.z * (bodyR + 1.4)};
+        Vec3 bA1{bUp.x * (bodyR + 1.2),    bUp.y * (bodyR + 1.2),    bUp.z * (bodyR + 1.2)};
+        Vec3 bA2{bFwd.x * (halfLen + bodyR + 1.5), bFwd.y * (halfLen + bodyR + 1.5), bFwd.z * (halfLen + bodyR + 1.5)};
+        Vec3 bInv0, bInv1, bInv2;
+        invert3x3(bA0, bA1, bA2, bInv0, bInv1, bInv2);
+        double legMeltK = 0.5 + 4.5 * (1.0 - loafE);
+        setF4(sc.bodyCenter, bodyCenter.x, bodyCenter.y, bodyCenter.z, legMeltK);
+        setF4(sc.invBody0, bInv0.x, bInv0.y, bInv0.z, 0.0);
+        setF4(sc.invBody1, bInv1.x, bInv1.y, bInv1.z, 0.0);
+        setF4(sc.invBody2, bInv2.x, bInv2.y, bInv2.z, 0.0);
+        setF4(sc.spinePelvis, rig.pelvis.x, rig.pelvis.y, rig.pelvis.z, rPel);
+        setF4(sc.spineMid,    rig.mid.x,    rig.mid.y,    rig.mid.z,    rMid);
+        setF4(sc.spineChest,  rig.chest.x,  rig.chest.y,  rig.chest.z,  rChs);
+        setF4(sc.spineBack,   rig.back.x,   rig.back.y,   rig.back.z,   gUp);
+
+        Vec3 rRight = nrm(J.dir({1.0, 0.0, 0.0}), {1.0, 0.0, 0.0});
+        Vec3 rFwd   = nrm(J.dir({0.0, 0.0, 1.0}), {0.0, 0.0, 1.0});
+        setF4(sc.rootRight, rRight.x, rRight.y, rRight.z, loafE);
+        setF4(sc.rootFwd,   rFwd.x,   rFwd.y,   rFwd.z,   J.sq);
+
+        // 8) Root, shadow, flags, face & spinner
+        double headFacingZ = rig.hz.y * SE + rig.hz.z * CE;
+        double spinnerVis = clamp(Q.spinner.alpha, 0.0, 1.0) * smooth(headFacingZ, -0.5, -0.15);
+        setF4(sc.rootPos, Q.root.x, Q.root.y, Q.root.z, OUTLINE_ISO);
+        setF4(sc.shadowParams, clamp(Q.shadow.alpha, 0.0, 1.0), std::max(0.15, Q.shadow.scale),
+              spinnerVis, static_cast<double>(bodyCapCount));
+        uint32_t mask = (opts.outline ? 1u : 0u) |
+                        (opts.shadow ? 2u : 0u) |
+                        (opts.rim ? 4u : 0u) |
+                        (opts.showPawPads ? 8u : 0u);
+        sc.flags[0] = static_cast<uint32_t>(opts.coat);
+        sc.flags[1] = mask;
+        sc.flags[2] = enableSsaa ? 1u : 0u;
+        sc.flags[3] = 0u;
+
+        setF4(sc.eyeParams0, clamp(Q.eyes.open, 0.0, 1.25), clamp(Q.eyes.lookX, -1.0, 1.0),
+              clamp(Q.eyes.lookY, -1.0, 1.0), clamp(Q.eyes.happy, 0.0, 1.0));
+        setF4(sc.eyeParams1, clamp(Q.eyes.dizzy, 0.0, 1.0), Q.eyes.phase,
+              clamp(Q.mouth.open, 0.0, 1.15), clamp(Q.spinner.alpha, 0.0, 1.0));
+        double eyeMinW = 0.95 / std::max(0.5, G);
+        setF4(sc.spinnerParams, Q.spinner.phase - std::floor(Q.spinner.phase), headFacingZ, eyeMinW, 0.0);
+
+        // 9) Coat palette
+        RGBA secondaryCol = (opts.coat == CatCoat::Orange)   ? ORANGE_PAL.stripe
+                          : (opts.coat == CatCoat::Calico)   ? RGBA::fromHex(0xEE8E35)
+                          : (opts.coat == CatCoat::Jianzhou) ? JIANZHOU_TABBY
+                                                             : BLACK_PAL.stripe;
+        RGBA tertiaryCol  = (opts.coat == CatCoat::Calico)   ? RGBA::fromHex(0x231F1E)
+                          : (opts.coat == CatCoat::Jianzhou) ? JIANZHOU_PAL.stripe
+                                                             : pal.stripe;
+        setRgba(sc.colFur,       pal.fur);
+        setRgba(sc.colSecondary, secondaryCol);
+        setRgba(sc.colTertiary,  tertiaryCol);
+        setRgba(sc.colRim,       pal.rim);
+        setRgba(sc.colEye,       pal.eye, pal.hasPupil ? 1.0 : 0.0);
+        setRgba(sc.colLid,       pal.lid);
+        setRgba(sc.colPupil,     pal.pupil);
+        setRgba(sc.colMouth,     pal.mouth);
+        setRgba(sc.colPad,       pal.pad, pal.hasStripe ? 1.0 : 0.0);
+        setRgba(sc.colSticker,   COL_STICKER);
+        setF4(sc.colSpin0, pal.spin0[0] / 255.0, pal.spin0[1] / 255.0, pal.spin0[2] / 255.0, 1.0);
+        setF4(sc.colSpin1, pal.spin1[0] / 255.0, pal.spin1[1] / 255.0, pal.spin1[2] / 255.0, 1.0);
+
+        // 10) Compute tight 3D AABB, 2D projected cat/shadow bounds & 3 hierarchical bounding spheres
+        double minX = 1e9, minY = 1e9, minZ = 1e9;
+        double maxX = -1e9, maxY = -1e9, maxZ = -1e9;
+        double minSx = 1e9, minSy = 1e9, maxSx = -1e9, maxSy = -1e9;
+        double shMinSx = 1e9, shMinSy = 1e9, shMaxSx = -1e9, shMaxSy = -1e9;
+        double shScale = std::max(0.15, Q.shadow.scale);
+
+        auto expandSphere = [&](Vec3 c, double r) {
+            minX = std::min(minX, c.x - r); maxX = std::max(maxX, c.x + r);
+            minY = std::min(minY, c.y - r); maxY = std::max(maxY, c.y + r);
+            minZ = std::min(minZ, c.z - r); maxZ = std::max(maxZ, c.z + r);
+            Proj2 p = project(c);
+            minSx = std::min(minSx, p.x - r); maxSx = std::max(maxSx, p.x + r);
+            minSy = std::min(minSy, p.y - r); maxSy = std::max(maxSy, p.y + r);
+            // Projected ground shadow contribution
+            constexpr double L = 0.34, P = 0.13, EA = 34.0;
+            double hAbove = std::max(0.0, c.y - floorY);
+            double I = EA * (1.0 - std::exp(-hAbove / EA));
+            double gx = Q.root.x + (c.x + L * I - Q.root.x) * shScale;
+            double gz = Q.root.z + (c.z + P * I - Q.root.z) * shScale;
+            double pen = (r + 5.5 + hAbove * 0.18) * shScale;
+            Proj2 gp = project({gx, floorY, gz});
+            shMinSx = std::min(shMinSx, gp.x - pen);
+            shMaxSx = std::max(shMaxSx, gp.x + pen);
+            shMinSy = std::min(shMinSy, gp.y - pen * SE - 3.0);
+            shMaxSy = std::max(shMaxSy, gp.y + pen * SE + 3.0);
+        };
+
+        // Expand across skull, all active capsules, and all feet
+        double skullMaxR = std::max({vlen(skA0), vlen(skA1), vlen(skA2)});
+        expandSphere(rig.head, skullMaxR);
+        for (int i = 0; i < 40; ++i) {
+            if (i >= bodyCapCount && i < 8) continue;
+            Vec3 pa{sc.capsules[i].a[0], sc.capsules[i].a[1], sc.capsules[i].a[2]};
+            Vec3 pb{sc.capsules[i].b[0], sc.capsules[i].b[1], sc.capsules[i].b[2]};
+            expandSphere(pa, sc.capsules[i].a[3]);
+            expandSphere(pb, sc.capsules[i].b[3]);
+        }
+        for (int i = 0; i < 4; ++i) {
+            Vec3 fc{sc.feet[i].center[0], sc.feet[i].center[1], sc.feet[i].center[2]};
+            double fr = std::max({sc.feet[i].side[3], sc.feet[i].sole[3], sc.feet[i].fwd[3]});
+            expandSphere(fc, fr);
+        }
+
+        // Pad 3D AABB & 2D bounds generously for smin blending + outline + AA
+        constexpr double AABB_PAD = 6.5;
+        minX -= AABB_PAD; minY -= AABB_PAD; minZ -= AABB_PAD;
+        maxX += AABB_PAD; maxY += AABB_PAD; maxZ += AABB_PAD;
+
+        double minRaySz = 1e9, maxRaySz = -1e9;
+        for (int maskC = 0; maskC < 8; ++maskC) {
+            double cy = (maskC & 2) ? maxY : minY;
+            double cz = (maskC & 4) ? maxZ : minZ;
+            double sz = cz * CE + cy * SE;
+            minRaySz = std::min(minRaySz, sz);
+            maxRaySz = std::max(maxRaySz, sz);
+        }
+
+        double outPad = (opts.outline ? OUTLINE_ISO : 0.0) + 4.5;
+        setF4(sc.catBounds2D,    minSx - outPad, minSy - outPad, maxSx + outPad, maxSy + outPad);
+        setF4(sc.shadowBounds2D, shMinSx - 10.0, shMinSy - 8.0,  shMaxSx + 10.0, shMaxSy + 8.0);
+        setF4(sc.sceneAabbMin,   minX, minY, minZ, minRaySz - 4.0);
+        setF4(sc.sceneAabbMax,   maxX, maxY, maxZ, maxRaySz + 4.0);
+
+        // Per-group bounding spheres (head+ears, tail, body+legs) for fast SDF early-skip
+        auto packGroupSphere = [&](int startCap, int endCap, bool includeSkull, bool includeFeet, float dst[4]) {
+            double gx0 = 1e9, gy0 = 1e9, gz0 = 1e9, gx1 = -1e9, gy1 = -1e9, gz1 = -1e9;
+            auto inc = [&](Vec3 p, double r) {
+                gx0 = std::min(gx0, p.x - r); gx1 = std::max(gx1, p.x + r);
+                gy0 = std::min(gy0, p.y - r); gy1 = std::max(gy1, p.y + r);
+                gz0 = std::min(gz0, p.z - r); gz1 = std::max(gz1, p.z + r);
+            };
+            if (includeSkull) inc(rig.head, skullMaxR);
+            for (int i = startCap; i < endCap; ++i) {
+                if (i >= bodyCapCount && i < 8) continue;
+                inc({sc.capsules[i].a[0], sc.capsules[i].a[1], sc.capsules[i].a[2]}, sc.capsules[i].a[3]);
+                inc({sc.capsules[i].b[0], sc.capsules[i].b[1], sc.capsules[i].b[2]}, sc.capsules[i].b[3]);
+            }
+            if (includeFeet) {
+                for (int i = 0; i < 4; ++i) {
+                    double fr = std::max({sc.feet[i].side[3], sc.feet[i].sole[3], sc.feet[i].fwd[3]});
+                    inc({sc.feet[i].center[0], sc.feet[i].center[1], sc.feet[i].center[2]}, fr);
+                }
+            }
+            Vec3 c{(gx0 + gx1) * 0.5, (gy0 + gy1) * 0.5, (gz0 + gz1) * 0.5};
+            double rad = 0.5 * std::sqrt((gx1 - gx0) * (gx1 - gx0) + (gy1 - gy0) * (gy1 - gy0) + (gz1 - gz0) * (gz1 - gz0)) + 0.5;
+            setF4(dst, c.x, c.y, c.z, rad);
+        };
+        packGroupSphere(32, 40, true,  false, sc.headBound);
+        packGroupSphere(20, 32, false, false, sc.tailBound);
+        packGroupSphere(0,  20, false, true,  sc.bodyBound);
+
+        return sc;
+    }
+
+private:
     struct PartRange {
         int part, a, b, rim;
     };

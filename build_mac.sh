@@ -27,6 +27,7 @@ FRAMEWORKS=(
   -framework Cocoa
   -framework CoreGraphics
   -framework QuartzCore
+  -framework Metal
   -framework Carbon
   -framework ApplicationServices
 )
@@ -44,6 +45,17 @@ for sz in 16 32 128 256; do
 done
 sips -z 512 512 "$BASE_PNG" --out "$ICONSET/icon_512x512.png" >/dev/null
 iconutil -c icns "$ICONSET" -o "$BUILD_DIR/AppIcon.icns"
+
+echo "==> Compiling Metal SDF shader (mac/cat_shader.metal -> cat.metallib)..."
+rm -f "$BUILD_DIR/cat.air" "$BUILD_DIR/cat.metallib"
+if xcrun -sdk macosx metal -std=macos-metal2.4 -O2 -Wall -Wextra \
+     -mmacosx-version-min="$MIN_MACOS" \
+     -c "$PROJ_DIR/mac/cat_shader.metal" -o "$BUILD_DIR/cat.air" && \
+   xcrun -sdk macosx metallib "$BUILD_DIR/cat.air" -o "$BUILD_DIR/cat.metallib"; then
+  echo "    Precompiled Metal library: $BUILD_DIR/cat.metallib"
+else
+  echo "    [WARN] Offline MetalToolchain unavailable; will bundle cat_shader.metal for runtime compilation."
+fi
 
 echo "==> Compiling Intel (x86_64) slice..."
 clang++ "${COMMON_FLAGS[@]}" -arch x86_64 \
@@ -81,6 +93,11 @@ mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
 cp "$BUILD_DIR/CatCursor_universal" "$STAGED_APP/Contents/MacOS/CatCursor"
 chmod +x "$STAGED_APP/Contents/MacOS/CatCursor"
 cp "$BUILD_DIR/AppIcon.icns" "$STAGED_APP/Contents/Resources/AppIcon.icns"
+if [[ -f "$BUILD_DIR/cat.metallib" ]]; then
+  cp "$BUILD_DIR/cat.metallib" "$STAGED_APP/Contents/Resources/cat.metallib"
+else
+  cp "$PROJ_DIR/mac/cat_shader.metal" "$STAGED_APP/Contents/Resources/cat_shader.metal"
+fi
 
 cat > "$STAGED_APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

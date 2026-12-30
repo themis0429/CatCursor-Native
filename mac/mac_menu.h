@@ -25,6 +25,7 @@ enum TrayCmd : NSInteger {
     CMD_FPS_AUTO          = 1015,
     CMD_FPS_60            = 1016,
     CMD_FPS_30            = 1017,
+    CMD_FPS_120           = 1018,
     CMD_CUR_CATNIP        = 1030,
     CMD_CUR_NATIVE        = 1031,
     CMD_CUR_LASER_DOT     = 1033,
@@ -42,6 +43,8 @@ enum TrayCmd : NSInteger {
     CMD_LANG_AUTO         = 1045,
     CMD_LANG_ZH           = 1046,
     CMD_LANG_EN           = 1047,
+    CMD_RENDER_METAL      = 1048,
+    CMD_RENDER_CPU        = 1049,
     CMD_OPACITY_RESET     = 1050,
     CMD_FOLLOW_RESET      = 1051,
     CMD_FOLLOW_CLASSIC    = 1053,
@@ -57,7 +60,7 @@ struct TrayMenuState {
     int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 3=LaserDot, 4=Dot
     int yarnMode = 1;          // 0=Always, 1=HideOnFileDrag, 2=Disabled
     int followSpeed = 100;     // 50..300 (0.5x..3.0x continuous) or 2=Classic (v1.0.0)
-    int fpsCap = 0;            // 0=Auto, 60, 30
+    int fpsCap = 120;          // 120=Locked 120Hz ProMotion (default), 0=Auto Adaptive, 60, 30
     int langMode = 0;          // 0=Auto, 1=Zh, 2=En
     bool isEnglish = false;
     bool autoPauseFs = true;
@@ -70,6 +73,8 @@ struct TrayMenuState {
     bool userPaused = false;
     bool autoPaused = false;
     bool eventTapActive = false;
+    bool useMetal = true;
+    bool metalAvailable = true;
     double liveFps = 0.0;
     double worstMs = 0.0;
 };
@@ -148,9 +153,12 @@ static NSMenuItem* makeSubmenu(NSString* title, NSArray<NSMenuItem*>* children) 
     } else if (st.autoPaused) {
         statusText = en ? @"CatCursor · Fullscreen Silent" : @"猫猫光标 · 全屏自动静默中";
     } else if (st.liveFps > 0.5) {
-        statusText = [NSString stringWithFormat:(en ? @"CatCursor · %.1f fps (worst %.1f ms)"
-                                                    : @"猫猫光标 · %.1f fps (峰值 %.1f ms)"),
-                                                st.liveFps, st.worstMs];
+        NSString* modeTag = st.useMetal ? @"Metal" : @"CPU";
+        statusText = [NSString stringWithFormat:(en ? @"CatCursor (%@) · %.1f fps (worst %.1f ms)"
+                                                    : @"猫猫光标 (%@) · %.1f fps (峰值 %.1f ms)"),
+                                                modeTag, st.liveFps, st.worstMs];
+    } else if (st.useMetal) {
+        statusText = en ? @"CatCursor · Metal SDF" : @"猫猫光标 · Metal 高画质";
     } else {
         statusText = en ? @"CatCursor · Native (0 MiB VRAM)" : @"猫猫光标 · 原生零显存";
     }
@@ -263,10 +271,17 @@ static NSMenuItem* makeSubmenu(NSString* title, NSArray<NSMenuItem*>* children) 
                             : [NSString stringWithFormat:@"检查更新 (v%@)", verStr];
 
     [menu addItem:makeSubmenu(en ? @"Settings" : @"设置", @[
+        makeSectionHeader(en ? @"Renderer" : @"渲染模式"),
+        makeItem(en ? @"Metal High Quality (Recommended)" : @"Metal 高画质（推荐）",
+                 catmac::CMD_RENDER_METAL, self, st.useMetal, st.metalAvailable),
+        makeItem(en ? @"CPU Zero-VRAM" : @"CPU 零显存",
+                 catmac::CMD_RENDER_CPU, self, !st.useMetal, YES),
+        [NSMenuItem separatorItem],
         makeSectionHeader(en ? @"Frame Rate Cap" : @"刷新率上限"),
-        makeItem(en ? @"Auto (Adaptive)" : @"自动高刷", catmac::CMD_FPS_AUTO, self, st.fpsCap == 0),
-        makeItem(@"60 FPS",                              catmac::CMD_FPS_60,   self, st.fpsCap == 60),
-        makeItem(@"30 FPS",                              catmac::CMD_FPS_30,   self, st.fpsCap == 30),
+        makeItem(en ? @"120 FPS (ProMotion)" : @"120 FPS（高刷锁定）", catmac::CMD_FPS_120,  self, st.fpsCap == 120),
+        makeItem(en ? @"Auto (Adaptive)"     : @"自动高刷（闲置省电）", catmac::CMD_FPS_AUTO, self, st.fpsCap == 0),
+        makeItem(@"60 FPS",                                            catmac::CMD_FPS_60,   self, st.fpsCap == 60),
+        makeItem(@"30 FPS",                                            catmac::CMD_FPS_30,   self, st.fpsCap == 30),
         [NSMenuItem separatorItem],
         makeItem(en ? @"Auto-Pause in Fullscreen" : @"全屏/游戏自动静默",     catmac::CMD_AUTO_FS,      self, st.autoPauseFs),
         makeItem(en ? @"Playful Animations"       : @"趣味互动彩蛋",          catmac::CMD_FUN_ANIMS,    self, st.funAnims),

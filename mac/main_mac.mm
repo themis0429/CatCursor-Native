@@ -14,6 +14,7 @@
 #include "../src/laser.h"
 
 #include "mac_sprite.h"
+#include "mac_metal_sprite.h"
 #include "mac_cursor.h"
 #include "mac_system.h"
 #include "mac_menu.h"
@@ -23,6 +24,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -141,9 +143,10 @@ struct MacApp;
 MacApp* g_app = nullptr;
 
 struct MacApp {
-    // Windows & renderer (0 MiB VRAM pure CPU software pipeline)
+    // Windows & renderer (dual-mode: Metal 3D SDF hybrid panel or 0 MiB VRAM CPU software pipeline)
     cat::RasterScratch sharedScratch;
     catmac::MacLayeredSprite catWin;
+    catmac::MacMetalSprite metalCatWin;
     catmac::MacLayeredSprite yarnWin;
     struct PawprintSlot {
         catmac::MacLayeredSprite win;
@@ -153,8 +156,13 @@ struct MacApp {
     };
     static constexpr int PAW_POOL_SIZE = 6;
     static constexpr double PAW_LIFE_MS = 1450.0;
+    static constexpr int PAW_BANK_BINS = 24;
     PawprintSlot pawPool[PAW_POOL_SIZE]{};
     int pawNextIdx = 0;
+    std::array<CGImageRef, PAW_BANK_BINS> pawBank{};
+    int pawBankSizeVal = 0;
+    double pawBankScale = 0.0;
+    CGDirectDisplayID pawBankDisplay = kCGNullDirectDisplay;
     catmac::MacCursorManager cursorMgr;
     catmac::MacTrayMenu trayMenu;
     cat::CatRig rig;
@@ -189,7 +197,7 @@ struct MacApp {
     int opacityPct = 100; // Global opacity ceiling: continuous 20..100%
     bool opacityDirty = false;
     bool followSpeedDirty = false;
-    int fpsCap = 0; // 0=Auto (up to 120Hz ProMotion + CPU headroom), 60, 30
+    int fpsCap = 120; // 120=Locked 120Hz ProMotion (default), 0=Auto Adaptive, 60, 30
     int followSpeed = cat::kFollowSpeedDefault; // 50..300 (0.5x..3.0x continuous) or 2=Classic (v1.0.0)
     std::atomic<bool> updateCheckRunning{false};
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
@@ -201,6 +209,9 @@ struct MacApp {
     bool showPawPads = true;    // default ON; toggleable in Settings
     bool showPawprints = false; // default OFF; toggleable in Settings
     bool fadeOnTextSelect = true;
+    bool preferMetal = true;    // default Metal high-quality SDF (auto-falls back to CPU if no MTLDevice)
+    bool metalActive = false;
+    bool metalAvailable = true;
     bool userPaused = false;
     bool autoPaused = false;
     bool suspended = false;
@@ -334,7 +345,7 @@ struct MacApp {
             coat = parseCoatName(c);
             sizeVal = s;
         }
-        int fc = 0; if (f >> fc && (fc == 0 || fc == 30 || fc == 60)) fpsCap = fc;
+        int fc = 120; if (f >> fc && (fc == 0 || fc == 30 || fc == 60 || fc == 120)) fpsCap = fc;
         int cs = 0;
         if (f >> cs && (cs >= 0 && cs <= 4)) {
             cursorStyle = (cs == 2) ? cat::CursorStyle::CatnipWand : static_cast<cat::CursorStyle>(cs);
@@ -353,6 +364,7 @@ struct MacApp {
         }
         int sp = 0; if (f >> sp && (sp == 0 || sp == 1)) showPawprints = (sp != 0);
         int pp = 1; if (f >> pp && (pp == 0 || pp == 1)) showPawPads = (pp != 0);
+        int rm = 1; if (f >> rm && (rm == 0 || rm == 1)) preferMetal = (rm != 0);
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
@@ -371,7 +383,8 @@ struct MacApp {
           << opacityPct << "\n"
           << static_cast<int>(followSpeed) << "\n"
           << (showPawprints ? 1 : 0) << "\n"
-          << (showPawPads ? 1 : 0) << "\n";
+          << (showPawPads ? 1 : 0) << "\n"
+          << (preferMetal ? 1 : 0) << "\n";
         f.flush();
         return f.good();
     }
@@ -384,8 +397,10 @@ struct MacApp {
             if (cs) coat = parseCoatName(cs.UTF8String);
             NSInteger s = [ud integerForKey:@"CatCursor.Size"];
             if (s == 55 || s == 78 || s == 116) sizeVal = static_cast<int>(s);
-            NSInteger fc = [ud integerForKey:@"CatCursor.FpsCap"];
-            if (fc == 0 || fc == 30 || fc == 60) fpsCap = static_cast<int>(fc);
+            if ([ud objectForKey:@"CatCursor.FpsCap"]) {
+                NSInteger fc = [ud integerForKey:@"CatCursor.FpsCap"];
+                if (fc == 0 || fc == 30 || fc == 60 || fc == 120) fpsCap = static_cast<int>(fc);
+            }
             NSInteger cur = [ud integerForKey:@"CatCursor.CursorStyle"];
             if (cur >= 0 && cur <= 4) {
                 cursorStyle = (cur == 2) ? cat::CursorStyle::CatnipWand : static_cast<cat::CursorStyle>(cur);
@@ -417,6 +432,8 @@ struct MacApp {
                 showPawprints = [ud boolForKey:@"CatCursor.ShowPawprints"];
             if ([ud objectForKey:@"CatCursor.ShowPawPads"])
                 showPawPads = [ud boolForKey:@"CatCursor.ShowPawPads"];
+            if ([ud objectForKey:@"CatCursor.RenderMode"])
+                preferMetal = ([ud integerForKey:@"CatCursor.RenderMode"] != 0);
             catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
             return true;
         }
@@ -440,6 +457,7 @@ struct MacApp {
             [ud setInteger:static_cast<NSInteger>(followSpeed) forKey:@"CatCursor.FollowSpeed"];
             [ud setBool:showPawprints forKey:@"CatCursor.ShowPawprints"];
             [ud setBool:showPawPads forKey:@"CatCursor.ShowPawPads"];
+            [ud setInteger:(preferMetal ? 1 : 0) forKey:@"CatCursor.RenderMode"];
             [ud synchronize];
         }
     }
@@ -457,8 +475,94 @@ struct MacApp {
         savePrefsToDefaults();
     }
 
-    void applyCaptureVisibility() {
+    NSPanel* activeCatPanel() const { return metalActive ? metalCatWin.panel() : catWin.panel(); }
+    NSInteger activeCatLevel() const { return metalActive ? metalCatWin.level() : catWin.level(); }
+    bool activeCatVisible() const { return metalActive ? metalCatWin.visible() : catWin.visible(); }
+
+    void setCatLevel(NSInteger lvl) {
+        if (metalActive) metalCatWin.setLevel(lvl);
+        else catWin.setLevel(lvl);
+    }
+
+    void placeCatBehindWindowNumber(NSInteger otherWindowNumber) {
+        if (metalActive) metalCatWin.placeBehindWindowNumber(otherWindowNumber);
+        else catWin.placeBehindWindowNumber(otherWindowNumber);
+    }
+
+    void ensureCatTopmost() {
+        if (metalActive) metalCatWin.ensureTopmost();
+        else catWin.ensureTopmost();
+    }
+
+    void hideCat(bool freeBuf) {
+        if (metalActive) metalCatWin.hide(freeBuf);
+        else catWin.hide(freeBuf);
+    }
+
+    bool initActiveCatWindow(NSInteger spriteLevel) {
+        if (preferMetal && metalAvailable) {
+            if (metalCatWin.create(spriteLevel)) {
+                metalActive = true;
+                metalCatWin.setExcludeFromCapture(hideFromCapture);
+                if (curDisplayId != kCGNullDirectDisplay) metalCatWin.syncDisplayColorSpace(curDisplayId);
+                return true;
+            }
+            // No MTLDevice or shader unavailable -> transparent fallback to CPU software backend
+            metalAvailable = false;
+            metalActive = false;
+        }
+        metalActive = false;
+        if (!catWin.create(spriteLevel)) return false;
         catWin.setExcludeFromCapture(hideFromCapture);
+        if (curDisplayId != kCGNullDirectDisplay) catWin.syncDisplayColorSpace(curDisplayId);
+        return true;
+    }
+
+    void rebindDisplayLink() {
+        if (@available(macOS 14.0, *)) {
+            if (!displayLinkTarget) return;
+            if (displayLink) {
+                [(CADisplayLink*)displayLink invalidate];
+                displayLink = nil;
+            }
+            NSPanel* p = activeCatPanel();
+            if (!p) return;
+            CADisplayLink* dl = [p displayLinkWithTarget:displayLinkTarget
+                                                selector:@selector(handleDisplayLink:)];
+            dl.paused = YES;
+            [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+            displayLink = dl;
+            lastDisplayLinkHz = 0;
+        }
+    }
+
+    void switchRenderBackend(bool wantMetal) {
+        if (wantMetal && !metalAvailable) return;
+        preferMetal = wantMetal;
+        savePrefs();
+        if (wantMetal == metalActive) return;
+
+        NSInteger curLvl = activeCatLevel();
+        if (metalActive) metalCatWin.destroy();
+        else catWin.destroy();
+
+        if (!initActiveCatWindow(curLvl)) return;
+        updateSpriteSizes();
+        yarnZState = 0;
+        budgetThrottled = false;
+        avgRenderMs = 2.0;
+        rebindDisplayLink();
+
+        if (!suspended && !closing) {
+            double now = catmac::nowMs();
+            renderFrame(now);
+            armNextTimer(now);
+        }
+    }
+
+    void applyCaptureVisibility() {
+        if (metalActive) metalCatWin.setExcludeFromCapture(hideFromCapture);
+        else catWin.setExcludeFromCapture(hideFromCapture);
         yarnWin.setExcludeFromCapture(hideFromCapture);
         cursorMgr.setExcludeFromCapture(hideFromCapture);
         for (auto& s : pawPool) {
@@ -471,6 +575,61 @@ struct MacApp {
         return false;
     }
 
+    void releasePawBank() {
+        for (auto& img : pawBank) {
+            if (img) { CGImageRelease(img); img = nullptr; }
+        }
+        pawBankSizeVal = 0;
+        pawBankScale = 0.0;
+        pawBankDisplay = kCGNullDirectDisplay;
+    }
+
+    double pawprintBoxDip() const {
+        return (sizeVal <= 55) ? 22.0 : (sizeVal <= 78 ? 26.0 : 32.0);
+    }
+
+    CGImageRef getPawprintImage(double angle, double scale, double boxDip) {
+        if (pawBankSizeVal != sizeVal ||
+            std::fabs(pawBankScale - backingScale) > 0.01 ||
+            pawBankDisplay != curDisplayId) {
+            releasePawBank();
+            pawBankSizeVal = sizeVal;
+            pawBankScale = backingScale;
+            pawBankDisplay = curDisplayId;
+        }
+        double norm = std::fmod(angle, cat::TAU);
+        if (norm < 0.0) norm += cat::TAU;
+        int bin = static_cast<int>(std::lround(norm / cat::TAU * PAW_BANK_BINS)) % PAW_BANK_BINS;
+        if (bin < 0) bin += PAW_BANK_BINS;
+        if (pawBank[bin]) return pawBank[bin];
+
+        int physSz = std::max(24, static_cast<int>(std::lround(boxDip * backingScale)));
+        CGColorSpaceRef cs = catmac::MacLayeredSprite::copyDisplayColorSpace(activeCatPanel(), curDisplayId);
+        if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+        CGBitmapInfo bi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                          static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
+        CGContextRef ctx = CGBitmapContextCreate(nullptr, static_cast<size_t>(physSz), static_cast<size_t>(physSz),
+                                                 8, static_cast<size_t>(physSz) * 4, cs, bi);
+        CGColorSpaceRelease(cs);
+        if (!ctx) return nullptr;
+        auto* px = static_cast<uint32_t*>(CGBitmapContextGetData(ctx));
+        if (!px) { CGContextRelease(ctx); return nullptr; }
+        std::memset(px, 0, static_cast<size_t>(physSz) * physSz * 4);
+        cat::Canvas2D c;
+        c.setScratch(&sharedScratch);
+        c.resize(physSz, physSz, px);
+        c.resetState();
+        c.save();
+        c.scale(backingScale, backingScale);
+        double qAngle = static_cast<double>(bin) * (cat::TAU / PAW_BANK_BINS);
+        cat::CatRig::drawPawprint(c, boxDip * 0.5, boxDip * 0.5, qAngle, scale);
+        c.restore();
+        CGImageRef img = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        pawBank[bin] = img;
+        return img;
+    }
+
     void clearPawprints(bool destroyPanels = false) {
         for (auto& s : pawPool) {
             s.active = false;
@@ -478,11 +637,12 @@ struct MacApp {
             if (destroyPanels) s.win.destroy();
             else s.win.setAlpha(0);
         }
+        if (destroyPanels) releasePawBank();
     }
 
     void prewarmPawprints() {
         if (!showPawprints || selfTest) return;
-        NSInteger pawLevel = std::max<NSInteger>(1, catWin.level() - 1);
+        NSInteger pawLevel = std::max<NSInteger>(1, activeCatLevel() - 1);
         for (auto& slot : pawPool) {
             if (!slot.win.panel()) {
                 if (slot.win.create(pawLevel)) {
@@ -490,6 +650,11 @@ struct MacApp {
                     if (curDisplayId != kCGNullDirectDisplay) slot.win.syncDisplayColorSpace(curDisplayId);
                 }
             }
+        }
+        double boxDip = pawprintBoxDip();
+        double sc = sizeVal / 100.0;
+        for (int b = 0; b < PAW_BANK_BINS; ++b) {
+            getPawprintImage(static_cast<double>(b) * (cat::TAU / PAW_BANK_BINS), sc, boxDip);
         }
     }
 
@@ -506,7 +671,7 @@ struct MacApp {
         auto& slot = pawPool[slotIdx];
         // Place pawprints one level below catWin/yarnWin so hardware window-level sorting keeps them
         // permanently behind the cat & yarn with ZERO per-footstep orderWindow WindowServer IPC!
-        NSInteger pawLevel = std::max<NSInteger>(1, catWin.level() - 1);
+        NSInteger pawLevel = std::max<NSInteger>(1, activeCatLevel() - 1);
         if (!slot.win.panel()) {
             if (!slot.win.create(pawLevel)) return;
             slot.win.setExcludeFromCapture(hideFromCapture);
@@ -514,24 +679,15 @@ struct MacApp {
         }
         slot.win.setLevel(pawLevel);
 
-        double boxDip = (sizeVal <= 55) ? 22.0 : (sizeVal <= 78 ? 26.0 : 32.0);
-        int physSz = std::max(24, static_cast<int>(std::lround(boxDip * backingScale)));
-        slot.win.canvas().setScratch(&sharedScratch);
-        slot.win.ensureSize(physSz, physSz);
-
-        auto& pctx = slot.win.canvas();
-        pctx.resetState();
-        pctx.clear();
-        pctx.save();
-        pctx.scale(backingScale, backingScale);
-        cat::CatRig::drawPawprint(pctx, boxDip * 0.5, boxDip * 0.5, angle, scale);
-        pctx.restore();
+        double boxDip = pawprintBoxDip();
+        CGImageRef img = getPawprintImage(angle, scale, boxDip);
+        if (!img) return;
 
         slot.bornMs = now;
         slot.active = true;
         uint8_t initAlpha = static_cast<uint8_t>(std::lround(std::clamp(0.18 * (catAlpha / 255.0) * 120.0, 4.0, 128.0)));
-        slot.win.present(monRect.left + dipX - boxDip * 0.5, monRect.top + dipY - boxDip * 0.5,
-                         boxDip, boxDip, backingScale, initAlpha);
+        slot.win.presentCachedImage(img, monRect.left + dipX - boxDip * 0.5, monRect.top + dipY - boxDip * 0.5,
+                                    boxDip, boxDip, backingScale, initAlpha);
         slot.lastAlpha = initAlpha;
     }
 
@@ -576,14 +732,16 @@ struct MacApp {
     }
 
     void syncYarnZOrder(bool wantYarnInFront, bool force = false) {
-        if (!yarnActive || !yarnWin.visible() || !catWin.visible()) return;
+        if (!yarnActive || !yarnWin.visible() || !activeCatVisible()) return;
         int wantState = wantYarnInFront ? 2 : 1;
         if (!force && wantState == yarnZState) return;
         yarnZState = wantState;
+        NSPanel* catP = activeCatPanel();
+        NSPanel* yarnP = yarnWin.panel();
         if (wantState == 1) {
-            yarnWin.placeBehind(catWin);
+            if (catP) yarnWin.placeBehindWindowNumber(catP.windowNumber);
         } else {
-            catWin.placeBehind(yarnWin);
+            if (yarnP) placeCatBehindWindowNumber(yarnP.windowNumber);
         }
     }
 
@@ -656,9 +814,13 @@ struct MacApp {
     void updateSpriteSizes() {
         SpriteBox box = spriteBoxForSize(sizeVal);
         int physCat = std::max(64, static_cast<int>(std::lround(box.dipSize * backingScale)));
-        catWin.canvas().setScratch(&sharedScratch);
         yarnWin.canvas().setScratch(&sharedScratch);
-        catWin.ensureSize(physCat, physCat);
+        if (metalActive) {
+            metalCatWin.ensureSize(physCat, physCat);
+        } else {
+            catWin.canvas().setScratch(&sharedScratch);
+            catWin.ensureSize(physCat, physCat);
+        }
         if (yarnWin.visible()) {
             int physYarn = std::max(64, static_cast<int>(std::lround(box.yarnDip * backingScale)));
             yarnWin.ensureSize(physYarn, physYarn);
@@ -693,12 +855,17 @@ struct MacApp {
         viewW = monRect.width();
         viewH = monRect.height();
         if (monChanged) {
-            catWin.syncDisplayColorSpace(curDisplayId);
+            if (metalActive) metalCatWin.syncDisplayColorSpace(curDisplayId);
+            else catWin.syncDisplayColorSpace(curDisplayId);
             yarnWin.syncDisplayColorSpace(curDisplayId);
             cursorMgr.syncDisplayColorSpace(curDisplayId);
             for (auto& s : pawPool) {
                 if (s.win.panel()) s.win.syncDisplayColorSpace(curDisplayId);
             }
+            releasePawBank();
+        }
+        if (monChanged || dpiChanged) {
+            if (!selfTest) cursorMgr.prewarm(cursorStyle, backingScale);
         }
         updateSpriteSizes();
 
@@ -1227,8 +1394,8 @@ struct MacApp {
             NSInteger targetLevel = (activeIme.visible && activeIme.layer > 0 && activeIme.layer <= baseSpriteLevel)
                                         ? std::max<NSInteger>(1, activeIme.layer - 1)
                                         : baseSpriteLevel;
-            bool levelChanged = (catWin.level() != targetLevel);
-            catWin.setLevel(targetLevel);
+            bool levelChanged = (activeCatLevel() != targetLevel);
+            setCatLevel(targetLevel);
             yarnWin.setLevel(targetLevel);
             if (levelChanged) {
                 NSInteger pawLevel = std::max<NSInteger>(1, targetLevel - 1);
@@ -1253,30 +1420,31 @@ struct MacApp {
                               catmac::rectsOverlapExpanded({hotCgX - 18.0, hotCgY - 18.0, hotCgX + 18.0, hotCgY + 18.0},
                                                            activeIme.bounds, 10.0);
 
-        // Batch cursor, cat, yarn, and pawprint updates into ONE atomic CoreAnimation transaction per VSync
-        // so WindowServer receives a single synchronized commit instead of 8-9 separate synchronous flushes!
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-
-        // Update floating micro cursor overlay (elastic wand / laser dot / sticker resize arrow)
+        // 1) Commit the floating cursor overlay IMMEDIATELY in its own flushed CoreAnimation transaction
+        // using the freshest hardware mouse position, BEFORE Metal/CPU cat rendering or pawprints,
+        // so cursor tracking stays razor-responsive and never stalls behind cat drawables!
         if (!selfTest) {
+            CGPoint freshCursorPt = catmac::currentMouseCgPoint();
             int activeResizeKind = resizeDragging ? std::max(0, dragResizeKind) : curSysCursor.resizeKind;
             uint8_t wandAlpha = imeOverlapWand ? 0 : 255;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
             cursorMgr.update(dragging, cursorStyle, wandQx, wandQy, activeResizeKind,
-                             hotCgX, hotCgY, backingScale, now, wandAlpha);
+                             freshCursorPt.x, freshCursorPt.y, backingScale, now, wandAlpha);
+            [CATransaction commit];
+            [CATransaction flush];
         }
+
+        // 2) Batch cat, yarn, and pawprint updates into ONE atomic CoreAnimation transaction per VSync
+        // (with CAMetalLayer.presentsWithTransaction = YES, cat window origin and Metal pixels land on the exact same VSync!)
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
 
         // Subpixel-exact DIP top-left of the size-adaptive cat sprite window
         SpriteBox box = spriteBoxForSize(sizeVal);
         double idealX = std::round(p.x) - box.anchorX;
         double idealY = std::round(p.y) - box.anchorY;
 
-        auto& ctx = catWin.canvas();
-        ctx.resetState();
-        ctx.clear();
-        ctx.save();
-        ctx.scale(backingScale, backingScale);
-        ctx.translate(-idealX, -idealY);
         cat::CatRig::DrawOpts opts;
         opts.x = p.x;
         opts.y = p.y;
@@ -1287,8 +1455,6 @@ struct MacApp {
         opts.showPawPads = showPawPads;
         opts.clipNoteAlpha = p.clipNoteAlpha;
         opts.clipNoteToss = p.clipNoteToss;
-        rig.draw(ctx, p.pose, opts);
-        ctx.restore();
 
         // Smooth hardware-alpha fade matching Windows (text hover/select) + macOS typing/IME protection,
         // capped by the user's global opacity ceiling (cat & yarn follow it; cursor wand stays 100% crisp).
@@ -1305,10 +1471,29 @@ struct MacApp {
         if (std::fabs(catAlpha - catAlphaTarget) < 0.6) catAlpha = catAlphaTarget;
         uint8_t presentAlpha = static_cast<uint8_t>(std::lround(std::clamp(catAlpha, 24.0, 255.0)));
 
-        catWin.present(monRect.left + idealX, monRect.top + idealY,
-                       box.dipSize, box.dipSize, backingScale, presentAlpha);
-        if (!selfTest && activeIme.visible && activeIme.layer == catWin.level() && activeIme.windowNumber > 0) {
-            catWin.placeBehindWindowNumber(activeIme.windowNumber);
+        if (metalActive) {
+            int physCat = std::max(64, static_cast<int>(std::lround(box.dipSize * backingScale)));
+            cat::CatRig::SolvedRig solved = rig.solvePose(p.pose, coat);
+            cat::CatMetalScene scene = cat::CatRig::packMetalScene(
+                solved, p.pose, opts, physCat, physCat, backingScale, idealX, idealY, true);
+            metalCatWin.renderAndPresent(scene, p.pose, solved, opts, rig, &sharedScratch,
+                                         idealX, idealY,
+                                         monRect.left + idealX, monRect.top + idealY,
+                                         box.dipSize, box.dipSize, backingScale, presentAlpha);
+        } else {
+            auto& ctx = catWin.canvas();
+            ctx.resetState();
+            ctx.clear();
+            ctx.save();
+            ctx.scale(backingScale, backingScale);
+            ctx.translate(-idealX, -idealY);
+            rig.draw(ctx, p.pose, opts);
+            ctx.restore();
+            catWin.present(monRect.left + idealX, monRect.top + idealY,
+                           box.dipSize, box.dipSize, backingScale, presentAlpha);
+        }
+        if (!selfTest && activeIme.visible && activeIme.layer == activeCatLevel() && activeIme.windowNumber > 0) {
+            placeCatBehindWindowNumber(activeIme.windowNumber);
         }
 
         if (fileDragging && !filePushGrabbed) {
@@ -1394,12 +1579,15 @@ struct MacApp {
         if (suspended || closing || menuOpen) return;
         if (!activeIme.visible) {
             if (yarnActive && yarnWin.visible()) {
-                auto& frontWin = (yarnZState == 2) ? yarnWin : catWin;
-                auto& backWin  = (yarnZState == 2) ? catWin  : yarnWin;
-                frontWin.ensureTopmost();
-                backWin.placeBehind(frontWin);
+                if (yarnZState == 2) {
+                    yarnWin.ensureTopmost();
+                    if (yarnWin.panel()) placeCatBehindWindowNumber(yarnWin.panel().windowNumber);
+                } else {
+                    ensureCatTopmost();
+                    if (activeCatPanel()) yarnWin.placeBehindWindowNumber(activeCatPanel().windowNumber);
+                }
             } else {
-                catWin.ensureTopmost();
+                ensureCatTopmost();
             }
         }
         cursorMgr.ensureTopmost();
@@ -1429,7 +1617,11 @@ struct MacApp {
         }
 
         int activeHz = (fpsCap > 0) ? std::min(fpsCap, monitorCap) : budgetHz;
-        int targetHz = (tier == 2) ? std::min(30, activeHz)
+        // When a custom cursor overlay is active without EventTap wake, keep the Auto-mode idle floor
+        // at 60Hz (instead of 30Hz) so sudden fast mouse swipes never hit a 33ms cold-start freeze.
+        int idleMinHz = (!eventTapRunning && cursorStyle != cat::CursorStyle::SystemNative) ? 60 : 30;
+        int targetHz = (fpsCap == 120) ? activeHz
+                     : (tier == 2) ? std::min(idleMinHz, activeHz)
                      : (tier == 1) ? std::min(60, activeHz)
                                    : activeHz;
         lastTargetHz = targetHz;
@@ -1504,6 +1696,8 @@ struct MacApp {
         st.userPaused = userPaused;
         st.autoPaused = autoPaused;
         st.eventTapActive = eventTapRunning;
+        st.useMetal = metalActive;
+        st.metalAvailable = metalAvailable;
         st.liveFps = lastLiveFps;
         st.worstMs = lastLiveWorstMs;
         return st;
@@ -1512,6 +1706,8 @@ struct MacApp {
     void handleCommand(NSInteger cmdId) {
         bool redrawNow = false;
         switch (cmdId) {
+            case catmac::CMD_RENDER_METAL:  switchRenderBackend(true);  return;
+            case catmac::CMD_RENDER_CPU:    switchRenderBackend(false); return;
             case catmac::CMD_COAT_BLACK:    coat = cat::CatCoat::Black;    savePrefs(); redrawNow = true; break;
             case catmac::CMD_COAT_ORANGE:   coat = cat::CatCoat::Orange;   savePrefs(); redrawNow = true; break;
             case catmac::CMD_COAT_CALICO:   coat = cat::CatCoat::Calico;   savePrefs(); redrawNow = true; break;
@@ -1533,9 +1729,10 @@ struct MacApp {
                 if (ctrl) ctrl->setFollowSpeed(followSpeed);
                 savePrefs();
                 break;
-            case catmac::CMD_FPS_AUTO:      fpsCap = 0;    savePrefs(); break;
-            case catmac::CMD_FPS_60:        fpsCap = 60;   savePrefs(); break;
-            case catmac::CMD_FPS_30:        fpsCap = 30;   savePrefs(); break;
+            case catmac::CMD_FPS_120:       fpsCap = 120;  savePrefs(); redrawNow = true; break;
+            case catmac::CMD_FPS_AUTO:      fpsCap = 0;    savePrefs(); redrawNow = true; break;
+            case catmac::CMD_FPS_60:        fpsCap = 60;   savePrefs(); redrawNow = true; break;
+            case catmac::CMD_FPS_30:        fpsCap = 30;   savePrefs(); redrawNow = true; break;
             case catmac::CMD_LANG_AUTO:
                 langMode = LangMode::Auto; savePrefs();
                 trayMenu.updateTooltip(suspended ? (userPaused ? trayTipPaused() : trayTipSilent()) : trayTipRunning());
@@ -1551,16 +1748,19 @@ struct MacApp {
             case catmac::CMD_CUR_CATNIP:
                 cursorStyle = cat::CursorStyle::CatnipWand;
                 wandQx = wandQy = 0; wandInited = false;
+                if (!selfTest) cursorMgr.prewarm(cursorStyle, backingScale);
                 savePrefs(); redrawNow = true;
                 break;
             case catmac::CMD_CUR_LASER_DOT:
                 cursorStyle = cat::CursorStyle::LaserDot;
                 wandBx = wandBy = wandBvx = wandBvy = 0.0; wandQx = wandQy = 0; wandInited = false;
+                if (!selfTest) cursorMgr.prewarm(cursorStyle, backingScale);
                 savePrefs(); redrawNow = true;
                 break;
             case catmac::CMD_CUR_DOT:
                 cursorStyle = cat::CursorStyle::Dot;
                 wandBx = wandBy = wandBvx = wandBvy = 0.0; wandQx = wandQy = 0; wandInited = false;
+                if (!selfTest) cursorMgr.prewarm(cursorStyle, backingScale);
                 savePrefs(); redrawNow = true;
                 break;
             case catmac::CMD_CUR_NATIVE:
@@ -1747,7 +1947,7 @@ struct MacApp {
             uninstallInputHooks();
             cursorMgr.restoreSystemCursor();
             ctrl.reset();
-            catWin.hide(false);
+            hideCat(false);
             trayMenu.updateTooltip(userPaused ? trayTipPaused() : trayTipSilent());
         } else {
             updateAppNap(true);
@@ -1834,6 +2034,7 @@ struct MacApp {
         trayMenu.destroy();
         clearPawprints(true);
         yarnWin.destroy();
+        metalCatWin.destroy();
         catWin.destroy();
     }
 };
@@ -2178,6 +2379,94 @@ int runRenderSamples(const std::string& outDir) {
     return 0;
 }
 
+int runRenderSamplesMetal(const std::string& outDir) {
+    mkdir(outDir.c_str(), 0755);
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+
+        catmac::MacMetalSprite metalSprite;
+        if (!metalSprite.initOffscreenOnly()) {
+            std::fprintf(stderr, "Failed to initialize Metal offscreen renderer\n");
+            return 1;
+        }
+        cat::RasterScratch scratch;
+        cat::CatRig rig;
+        const auto& clips = cat::CatClips::instance();
+        constexpr int W = 450, H = 450;
+        constexpr double DPI = 2.0;
+
+        struct Sample {
+            const char* file;
+            cat::CatCoat coat;
+            cat::ClipId clip;
+            double t;
+            double yawDeg;
+            double clipNoteAlpha;
+            double spinnerAlpha;
+        };
+        const std::vector<Sample> samples = {
+            {"01_black_idle.png",       cat::CatCoat::Black,    cat::ClipId::Idle,         0.25, -45.0, 0.0, 0.0},
+            {"02_orange_idle.png",      cat::CatCoat::Orange,   cat::ClipId::Idle,         0.25, -45.0, 0.0, 0.0},
+            {"03_black_paw.png",        cat::CatCoat::Black,    cat::ClipId::PawLeft,      0.40, -45.0, 0.0, 0.0},
+            {"04_orange_sleep.png",     cat::CatCoat::Orange,   cat::ClipId::Sleep,        0.50, -35.0, 0.0, 0.0},
+            {"05_black_purr.png",       cat::CatCoat::Black,    cat::ClipId::Purr360,      0.50, -45.0, 0.0, 0.0},
+            {"06_black_dizzy.png",      cat::CatCoat::Black,    cat::ClipId::SpinFall,     0.72, -45.0, 0.0, 0.0},
+            {"07_orange_run.png",       cat::CatCoat::Orange,   cat::ClipId::Run,          0.30,  75.0, 0.0, 0.0},
+            {"08_black_meow.png",       cat::CatCoat::Black,    cat::ClipId::Meow,         0.45, -35.0, 0.0, 0.0},
+            {"09_calico_idle.png",      cat::CatCoat::Calico,   cat::ClipId::Idle,         0.25, -45.0, 0.0, 0.0},
+            {"10_calico_run.png",       cat::CatCoat::Calico,   cat::ClipId::Run,          0.30,  75.0, 0.0, 0.0},
+            {"11_calico_sleep.png",     cat::CatCoat::Calico,   cat::ClipId::Sleep,        0.50, -35.0, 0.0, 0.0},
+            {"12_calico_paw.png",       cat::CatCoat::Calico,   cat::ClipId::PawLeft,      0.40, -45.0, 0.0, 0.0},
+            {"13_calico_purr.png",      cat::CatCoat::Calico,   cat::ClipId::Purr360,      0.50, -45.0, 0.0, 0.0},
+            {"14_calico_meow.png",      cat::CatCoat::Calico,   cat::ClipId::Meow,         0.45, -35.0, 0.0, 0.0},
+            {"15_calico_stand.png",     cat::CatCoat::Calico,   cat::ClipId::Idle,         0.25,  45.0, 0.0, 0.0},
+            {"16_jianzhou_idle.png",    cat::CatCoat::Jianzhou, cat::ClipId::Idle,         0.25, -45.0, 0.0, 0.0},
+            {"17_jianzhou_run.png",     cat::CatCoat::Jianzhou, cat::ClipId::Run,          0.30,  75.0, 0.0, 0.0},
+            {"18_jianzhou_sleep.png",   cat::CatCoat::Jianzhou, cat::ClipId::Sleep,        0.50, -35.0, 0.0, 0.0},
+            {"19_jianzhou_paw.png",     cat::CatCoat::Jianzhou, cat::ClipId::PawLeft,      0.40, -45.0, 0.0, 0.0},
+            {"20_jianzhou_purr.png",    cat::CatCoat::Jianzhou, cat::ClipId::Purr360,      0.50, -45.0, 0.0, 0.0},
+            {"21_jianzhou_pounce.png",  cat::CatCoat::Jianzhou, cat::ClipId::PounceWiggle, 0.50, -45.0, 0.0, 0.0},
+            {"22_calico_pads_spin.png", cat::CatCoat::Calico,   cat::ClipId::SpinFall,     0.66, -35.0, 0.0, 0.0},
+            {"23_orange_pads_paw.png",  cat::CatCoat::Orange,   cat::ClipId::PawLeft,      0.24, -28.0, 0.0, 0.0},
+            {"24_calico_clipnote.png",  cat::CatCoat::Calico,   cat::ClipId::Idle,         0.25, -30.0, 1.0, 0.0},
+            {"25_black_spinner.png",    cat::CatCoat::Black,    cat::ClipId::Loading,      0.45, -20.0, 0.0, 1.0},
+        };
+
+        std::vector<uint32_t> bgra;
+        for (const auto& s : samples) {
+            cat::CatPose pose = clips.eval(s.clip, s.t, s.yawDeg * cat::DEG);
+            pose.root.yaw += s.yawDeg * cat::DEG;
+            if (s.spinnerAlpha > 0.01) {
+                pose.spinner.alpha = s.spinnerAlpha;
+                pose.spinner.phase = 0.35;
+            }
+            cat::CatRig::DrawOpts opts;
+            opts.x = (W / DPI) * 0.5;
+            opts.y = (H / DPI) * 0.65;
+            opts.scale = 1.05;
+            opts.coat = s.coat;
+            opts.showPawPads = true;
+            opts.clipNoteAlpha = s.clipNoteAlpha;
+
+            cat::CatRig::SolvedRig solved = rig.solvePose(pose, s.coat);
+            cat::CatMetalScene scene = cat::CatRig::packMetalScene(
+                solved, pose, opts, W, H, DPI, 0.0, 0.0, true);
+            if (!metalSprite.renderOffscreen(scene, pose, solved, opts, rig, &scratch,
+                                             0.0, 0.0, DPI, W, H, bgra)) {
+                std::fprintf(stderr, "Metal renderOffscreen failed on %s\n", s.file);
+                return 1;
+            }
+            catmac::savePremulBgraAsPng(outDir + "/" + s.file, bgra.data(), W, H, true);
+        }
+        std::printf("Rendered %zu Metal SDF samples to %s (device=%s, precompiled=%s)\n",
+                    samples.size(), outDir.c_str(), metalSprite.deviceName().c_str(),
+                    metalSprite.loadedFromPrecompiledMetallib() ? "YES" : "NO");
+        metalSprite.destroy();
+    }
+    return 0;
+}
+
 int runRenderCursors(const std::string& outPath) {
     constexpr int CELL = 180;
     constexpr int W = CELL * 3, H = CELL * 3;
@@ -2361,7 +2650,7 @@ int runSelfTest() {
         tmpApp.selfTest = true;
         tmpApp.coat = cat::CatCoat::Jianzhou;
         tmpApp.sizeVal = 116;
-        tmpApp.fpsCap = 60;
+        tmpApp.fpsCap = 120;
         tmpApp.cursorStyle = cat::CursorStyle::Dot;
         tmpApp.yarnMode = YarnMode::Disabled;
         tmpApp.hideFromCapture = true;
@@ -2370,13 +2659,14 @@ int runSelfTest() {
         tmpApp.followSpeed = 180;
         tmpApp.showPawprints = true;
         tmpApp.showPawPads = false;
+        tmpApp.preferMetal = false;
         std::string tmpPref = "/tmp/catcursor_mac_selftest_prefs.txt";
         check(tmpApp.savePrefsToFile(tmpPref), "Preferences save to file");
         MacApp loaded;
         check(loaded.loadPrefsFromFile(tmpPref) &&
               loaded.coat == cat::CatCoat::Jianzhou &&
               loaded.sizeVal == 116 &&
-              loaded.fpsCap == 60 &&
+              loaded.fpsCap == 120 &&
               loaded.cursorStyle == cat::CursorStyle::Dot &&
               loaded.yarnMode == YarnMode::Disabled &&
               loaded.hideFromCapture == true &&
@@ -2384,7 +2674,8 @@ int runSelfTest() {
               loaded.opacityPct == 70 &&
               loaded.followSpeed == 180 &&
               loaded.showPawprints == true &&
-              loaded.showPawPads == false,
+              loaded.showPawPads == false &&
+              loaded.preferMetal == false,
               "Preferences reload round-trip");
         check(cat::compareSemVer("1.1.4", "v1.1.5") == -1 &&
               cat::compareSemVer("1.1.5", "v1.1.5") == 0 &&
@@ -2392,14 +2683,68 @@ int runSelfTest() {
               "SemVer update comparison & tag extraction");
         std::remove(tmpPref.c_str());
 
+        // 7b) Metal SDF packing, offscreen 4-coat rendering & panel capture-exclusion check
+        {
+            check(sizeof(cat::CatMetalScene) <= 4096, "CatMetalScene fits in 4KB setFragmentBytes limit");
+            bool allMetalScenesFinite = true;
+            for (int i = 0; i < static_cast<int>(cat::ClipId::Count); ++i) {
+                cat::CatPose p = clips.eval(static_cast<cat::ClipId>(i), 0.45, -45.0 * cat::DEG);
+                cat::CatRig::DrawOpts o;
+                o.x = 120.0; o.y = 152.0; o.scale = 0.78; o.coat = cat::CatCoat::Calico;
+                auto solved = rig.solvePose(p, o.coat);
+                auto sc = cat::CatRig::packMetalScene(solved, p, o, 480, 480, 2.0, 0.0, 0.0, true);
+                const float* fptr = reinterpret_cast<const float*>(&sc);
+                for (size_t k = 0; k < sizeof(sc) / sizeof(float); ++k) {
+                    if (k >= offsetof(cat::CatMetalScene, flags) / sizeof(float) &&
+                        k < (offsetof(cat::CatMetalScene, flags) + sizeof(sc.flags)) / sizeof(float)) continue;
+                    if (!std::isfinite(fptr[k])) { allMetalScenesFinite = false; break; }
+                }
+            }
+            check(allMetalScenesFinite, "All 21 CatClips pack finite CatMetalScene structs");
+
+            catmac::MacMetalSprite metalSp;
+            bool mCreated = metalSp.create(kCGStatusWindowLevel + 1);
+            check(mCreated, "MacMetalSprite create & shader pipeline load");
+            if (mCreated) {
+                metalSp.setExcludeFromCapture(true);
+                check(metalSp.panel().sharingType == NSWindowSharingNone,
+                      "MacMetalSprite hide from screen capture (NSWindowSharingNone)");
+                std::vector<uint32_t> mPx;
+                for (int ci = 0; ci < 4; ++ci) {
+                    cat::CatPose pose = clips.eval(cat::ClipId::Idle, 0.25, -45.0 * cat::DEG);
+                    pose.root.yaw += -45.0 * cat::DEG;
+                    cat::CatRig::DrawOpts o;
+                    o.x = 120.0; o.y = 152.0; o.scale = 0.78; o.coat = coats[ci];
+                    auto solved = rig.solvePose(pose, o.coat);
+                    auto sc = cat::CatRig::packMetalScene(solved, pose, o, 480, 480, 2.0, 0.0, 0.0, true);
+                    bool rok = metalSp.renderOffscreen(sc, pose, solved, o, rig, &scratch, 0.0, 0.0, 2.0, 480, 480, mPx);
+                    int opaque = 0, semi = 0, empty = 0;
+                    for (uint32_t pxv : mPx) {
+                        uint32_t a = (pxv >> 24) & 0xFFu;
+                        if (a == 0) ++empty;
+                        else if (a == 255) ++opaque;
+                        else ++semi;
+                    }
+                    bool ok = rok && (opaque > 2000 && semi > 200 && empty > 150000);
+                    char mbuf[112];
+                    std::snprintf(mbuf, sizeof(mbuf),
+                                  "Metal coat #%d render alpha (opaque=%d semi=%d empty=%d, metallib=%s)",
+                                  ci, opaque, semi, empty, metalSp.loadedFromPrecompiledMetallib() ? "YES" : "NO");
+                    check(ok, mbuf);
+                }
+                metalSp.destroy();
+            }
+        }
+
         // 8) End-to-end Yarn Ball drag pipeline verification (LeftDown -> move >3pt -> beginYarn -> render)
         {
             MacApp dragApp;
             dragApp.selfTest = true;
+            dragApp.preferMetal = false;
             dragApp.yarnMode = YarnMode::HideOnFileDrag;
-            dragApp.catWin.create(kCGStatusWindowLevel + 1);
+            dragApp.initActiveCatWindow(kCGStatusWindowLevel + 1);
             dragApp.yarnWin.create(kCGStatusWindowLevel + 1);
-            dragApp.catWin.setExcludeFromCapture(true);
+            dragApp.applyCaptureVisibility();
             dragApp.yarnWin.setExcludeFromCapture(true);
             dragApp.updateMonitorFor(400.0, 400.0, true);
             double t0 = 5000.0;
@@ -2461,32 +2806,38 @@ int runSelfTest() {
     return fails == 0 ? 0 : 1;
 }
 
-int runBench(int seconds) {
-    std::string logPath = catmac::getPortableDir() + "/bench_mac.log";
-    std::ofstream log(logPath, std::ios::trunc);
-
+int runBenchSingle(int seconds, bool useMetal, std::ofstream& log) {
     @autoreleasepool {
-        [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-
         catmac::MonitorMetrics mm = catmac::queryMonitorForCgPoint(100.0, 100.0);
         double scale = mm.backingScale;
         SpriteBox box = spriteBoxForSize(78);
         int physCat = static_cast<int>(std::lround(box.dipSize * scale));
 
         cat::RasterScratch scratch;
-        catmac::MacLayeredSprite catWin;
-        catWin.create(kCGStatusWindowLevel + 1);
-        catWin.setExcludeFromCapture(true);
-        catWin.canvas().setScratch(&scratch);
-        catWin.ensureSize(physCat, physCat);
+        catmac::MacLayeredSprite cpuWin;
+        catmac::MacMetalSprite metalWin;
+        if (useMetal) {
+            if (!metalWin.create(kCGStatusWindowLevel + 1)) {
+                std::fprintf(stderr, "[Metal] unavailable, skipping Metal benchmark\n");
+                return 1;
+            }
+            metalWin.setExcludeFromCapture(true);
+            metalWin.ensureSize(physCat, physCat);
+        } else {
+            cpuWin.create(kCGStatusWindowLevel + 1);
+            cpuWin.setExcludeFromCapture(true);
+            cpuWin.canvas().setScratch(&scratch);
+            cpuWin.ensureSize(physCat, physCat);
+        }
 
         cat::CatRig rig;
         cat::CatController ctrl(400.0, 300.0, 0.78, false);
         ctrl.setBounds(mm.monRect.width(), mm.monRect.height());
 
         std::vector<double> renderTimes;
-        renderTimes.reserve(seconds * 140);
+        std::vector<double> gpuTimes;
+        renderTimes.reserve(seconds * 1200);
+        gpuTimes.reserve(seconds * 1200);
 
         double tStart = catmac::nowMs();
         double tEnd = tStart + seconds * 1000.0;
@@ -2505,28 +2856,78 @@ int runBench(int seconds) {
 
                 double idealX = std::round(p.x) - box.anchorX;
                 double idealY = std::round(p.y) - box.anchorY;
-                auto& ctx = catWin.canvas();
-                ctx.resetState();
-                ctx.clear();
-                ctx.save();
-                ctx.scale(scale, scale);
-                ctx.translate(-idealX, -idealY);
                 cat::CatRig::DrawOpts opts;
                 opts.x = p.x; opts.y = p.y; opts.scale = p.scale; opts.coat = cat::CatCoat::Calico;
-                rig.draw(ctx, p.pose, opts);
-                ctx.restore();
+                opts.showPawPads = true;
 
-                catWin.present(mm.monRect.left + idealX, mm.monRect.top + idealY,
-                               box.dipSize, box.dipSize, scale, 255);
+                if (useMetal) {
+                    auto solved = rig.solvePose(p.pose, opts.coat);
+                    auto sc = cat::CatRig::packMetalScene(solved, p.pose, opts, physCat, physCat, scale, idealX, idealY, true);
+                    double gpuMs = 0.0;
+                    metalWin.renderBenchFrame(sc, physCat, physCat, gpuMs);
+                    if (gpuMs > 0.0) gpuTimes.push_back(gpuMs);
+                } else {
+                    auto& ctx = cpuWin.canvas();
+                    ctx.resetState();
+                    ctx.clear();
+                    ctx.save();
+                    ctx.scale(scale, scale);
+                    ctx.translate(-idealX, -idealY);
+                    rig.draw(ctx, p.pose, opts);
+                    ctx.restore();
+                    cpuWin.present(mm.monRect.left + idealX, mm.monRect.top + idealY,
+                                   box.dipSize, box.dipSize, scale, 255);
+                }
 
                 double dtMs = catmac::nowMs() - f0;
                 renderTimes.push_back(dtMs);
             }
         }
 
+        // Also run a real 120Hz RunLoop-paced live CAMetalLayer present pass with fast-moving origin
+        // so we measure true live present CPU latency & physFootprint (including presentsWithTransaction sync).
+        double livePresAvg = 0.0, livePresP95 = 0.0, livePresMax = 0.0;
+        if (useMetal) {
+            std::vector<double> presTimes;
+            presTimes.reserve(60);
+            for (int k = 0; k < 60; ++k) {
+                @autoreleasepool {
+                    angle += 0.14;
+                    double mx = 400.0 + std::cos(angle) * 280.0;
+                    double my = 300.0 + std::sin(angle) * 180.0;
+                    simNow += 8.33;
+                    ctrl.pointerMove(mx, my, simNow);
+                    const auto& p = ctrl.update(0.00833, simNow);
+                    double idealX = std::round(p.x) - box.anchorX;
+                    double idealY = std::round(p.y) - box.anchorY;
+                    cat::CatRig::DrawOpts opts;
+                    opts.x = p.x; opts.y = p.y; opts.scale = p.scale; opts.coat = cat::CatCoat::Calico;
+                    opts.showPawPads = true;
+                    double p0 = catmac::nowMs();
+                    auto solved = rig.solvePose(p.pose, opts.coat);
+                    auto sc = cat::CatRig::packMetalScene(solved, p.pose, opts, physCat, physCat, scale, idealX, idealY, true);
+                    metalWin.renderAndPresent(sc, p.pose, solved, opts, rig, &scratch,
+                                              idealX, idealY, mm.monRect.left + idealX, mm.monRect.top + idealY,
+                                              box.dipSize, box.dipSize, scale, 255);
+                    [CATransaction flush];
+                    presTimes.push_back(catmac::nowMs() - p0);
+                    double spent = catmac::nowMs() - p0;
+                    double remSec = std::max(0.0005, (8.33 - spent) / 1000.0);
+                    [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:remSec]];
+                }
+            }
+            std::sort(presTimes.begin(), presTimes.end());
+            double ps = 0.0;
+            for (double v : presTimes) ps += v;
+            livePresAvg = ps / presTimes.size();
+            livePresP95 = presTimes[static_cast<size_t>(presTimes.size() * 0.95)];
+            livePresMax = presTimes.back();
+        }
+
         auto mem = catmac::queryProcessMemory();
         bool zeroGpu = catmac::checkZeroGpuContextLoaded();
-        catWin.destroy();
+        if (useMetal) metalWin.destroy();
+        else cpuWin.destroy();
 
         std::sort(renderTimes.begin(), renderTimes.end());
         double sum = 0.0;
@@ -2538,13 +2939,43 @@ int runBench(int seconds) {
         double mx  = renderTimes.empty() ? 0.0 : renderTimes.back();
         double maxFps = avg > 0.0 ? (1000.0 / avg) : 0.0;
 
+        double gpuAvg = 0.0;
+        if (!gpuTimes.empty()) {
+            double gSum = 0.0;
+            for (double v : gpuTimes) gSum += v;
+            gpuAvg = gSum / gpuTimes.size();
+        }
+
         char summary[512];
-        std::snprintf(summary, sizeof(summary),
-                      "Bench %ds @ %.1fx (%dx%d px): frames=%zu avg=%.2fms (%.0f FPS max) p50=%.2fms p95=%.2fms p99=%.2fms max=%.2fms | physFootprint=%.2f MB RSS=%.2f MB | zeroGpu=%s",
-                      seconds, scale, physCat, physCat, renderTimes.size(), avg, maxFps, p50, p95, p99, mx,
-                      mem.physFootprintMB, mem.residentMB, zeroGpu ? "YES" : "NO");
+        if (useMetal) {
+            std::snprintf(summary, sizeof(summary),
+                          "[Metal] Bench %ds @ %.1fx (%dx%d px): frames=%zu avg=%.2fms (gpu=%.2fms, %.0f FPS max) p50=%.2fms p95=%.2fms p99=%.2fms max=%.2fms | 120Hz livePresent avg=%.2fms p95=%.2fms max=%.2fms | physFootprint=%.2f MB RSS=%.2f MB | zeroMetaKit=%s",
+                          seconds, scale, physCat, physCat, renderTimes.size(), avg, gpuAvg, maxFps, p50, p95, p99, mx,
+                          livePresAvg, livePresP95, livePresMax,
+                          mem.physFootprintMB, mem.residentMB, zeroGpu ? "YES" : "NO");
+        } else {
+            std::snprintf(summary, sizeof(summary),
+                          "[CPU  ] Bench %ds @ %.1fx (%dx%d px): frames=%zu avg=%.2fms (%.0f FPS max) p50=%.2fms p95=%.2fms p99=%.2fms max=%.2fms | physFootprint=%.2f MB RSS=%.2f MB | zeroMetaKit=%s",
+                          seconds, scale, physCat, physCat, renderTimes.size(), avg, maxFps, p50, p95, p99, mx,
+                          mem.physFootprintMB, mem.residentMB, zeroGpu ? "YES" : "NO");
+        }
         log << summary << "\n";
         std::printf("%s\n", summary);
+    }
+    return 0;
+}
+
+int runBench(int seconds, int mode) {
+    // mode: 0 = compare CPU then Metal, 1 = CPU only, 2 = Metal only
+    std::string logPath = catmac::getPortableDir() + "/bench_mac.log";
+    std::ofstream log(logPath, std::ios::trunc);
+
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+
+        if (mode == 0 || mode == 1) runBenchSingle(seconds, false, log);
+        if (mode == 0 || mode == 2) runBenchSingle(seconds, true, log);
     }
     return 0;
 }
@@ -2594,10 +3025,21 @@ int main(int argc, const char* argv[]) {
         }
         if (std::strcmp(argv[i], "--bench") == 0) {
             int sec = (i + 1 < argc) ? std::max(1, std::atoi(argv[i + 1])) : 4;
-            return runBench(sec);
+            return runBench(sec, 0);
+        }
+        if (std::strcmp(argv[i], "--bench-cpu") == 0) {
+            int sec = (i + 1 < argc) ? std::max(1, std::atoi(argv[i + 1])) : 4;
+            return runBench(sec, 1);
+        }
+        if (std::strcmp(argv[i], "--bench-metal") == 0) {
+            int sec = (i + 1 < argc) ? std::max(1, std::atoi(argv[i + 1])) : 4;
+            return runBench(sec, 2);
         }
         if (std::strcmp(argv[i], "--render-samples") == 0 && i + 1 < argc) {
             return runRenderSamples(argv[i + 1]);
+        }
+        if (std::strcmp(argv[i], "--render-samples-metal") == 0 && i + 1 < argc) {
+            return runRenderSamplesMetal(argv[i + 1]);
         }
         if (std::strcmp(argv[i], "--render-cursors") == 0 && i + 1 < argc) {
             return runRenderCursors(argv[i + 1]);
@@ -2640,9 +3082,9 @@ int main(int argc, const char* argv[]) {
         [wsnc addObserver:delegate selector:@selector(onSpaceOrWake:) name:NSWorkspaceScreensDidWakeNotification object:nil];
         [wsnc addObserver:delegate selector:@selector(onSpaceOrWake:) name:NSWorkspaceDidWakeNotification object:nil];
 
-        // Create pure CPU floating sprite windows (above Dock/MenuBar, below NSMenu popups)
+        // Create floating sprite windows (Metal hybrid by default, auto-falling back to CPU if unavailable)
         NSInteger spriteLevel = kCGStatusWindowLevel + 1;
-        if (!app.catWin.create(spriteLevel) || !app.yarnWin.create(spriteLevel)) {
+        if (!app.initActiveCatWindow(spriteLevel) || !app.yarnWin.create(spriteLevel)) {
             g_app = nullptr;
             return 1;
         }
@@ -2714,10 +3156,11 @@ int main(int argc, const char* argv[]) {
                     CFAbsoluteTime tickAbs = CFAbsoluteTimeGetCurrent();
                     double now = catmac::nowMs();
                     CGPoint pt = catmac::currentMouseCgPoint();
-                    // Software VSync divisor skip guarantees true 30Hz nap tier & explicit 30/60 FPS caps
-                    // even on fixed-60Hz displays where CADisplayLink.preferredFrameRateRange still ticks at 60Hz.
-                    if (appPtr->lastTargetHz > 0 && appPtr->lastRenderedFrameMs > 0.0) {
-                        double minGapMs = (1000.0 / static_cast<double>(appPtr->lastTargetHz)) * 0.80;
+                    // Software VSync divisor skip is ONLY needed when dividing below native display refresh
+                    // (e.g. 30/60 FPS cap or idle nap). Never skip at native monHz (e.g. 120Hz ProMotion),
+                    // otherwise a tiny 1.7ms tick jitter triggers a spurious full-frame drop!
+                    if (appPtr->lastTargetHz > 0 && appPtr->lastTargetHz < appPtr->monHz && appPtr->lastRenderedFrameMs > 0.0) {
+                        double minGapMs = (1000.0 / static_cast<double>(appPtr->lastTargetHz)) * 0.72;
                         if ((now - appPtr->lastRenderedFrameMs) < minGapMs) {
                             bool pointerMoved = !appPtr->hasPrevPt ||
                                                 std::fabs(pt.x - appPtr->prevCgX) > 0.5 ||
@@ -2734,11 +3177,7 @@ int main(int argc, const char* argv[]) {
                     appPtr->armNextTimer(now, tickAbs);
                 }
             };
-            CADisplayLink* dl = [app.catWin.panel() displayLinkWithTarget:app.displayLinkTarget
-                                                                 selector:@selector(handleDisplayLink:)];
-            dl.paused = YES;
-            [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-            app.displayLink = dl;
+            app.rebindDisplayLink();
         } else {
             app.animTimer = CFRunLoopTimerCreate(kCFAllocatorDefault,
                                                  CFAbsoluteTimeGetCurrent() + 1e9,
