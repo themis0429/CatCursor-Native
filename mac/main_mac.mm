@@ -21,6 +21,7 @@
 
 #include <pthread.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -56,14 +57,21 @@ willPerformHTTPRedirection:(NSHTTPURLResponse*)response
 
 // Hardware VSync CADisplayLink target (macOS 14+, zero Metal/OpenGL, eliminates VSync phase-slip judder)
 @interface CatDisplayLinkTarget : NSObject
-@property (nonatomic, copy) void (^onTick)(void);
+@property (nonatomic, copy) void (^onTick)(double dlTimestamp, double dlTargetTimestamp);
 - (void)handleDisplayLink:(id)link;
 @end
 
 @implementation CatDisplayLinkTarget
 - (void)handleDisplayLink:(id)link {
-    (void)link;
-    if (self.onTick) self.onTick();
+    double ts = 0.0, targetTs = 0.0;
+    if (@available(macOS 14.0, *)) {
+        CADisplayLink* dl = (CADisplayLink*)link;
+        if (dl) {
+            ts = static_cast<double>(dl.timestamp);
+            targetTs = static_cast<double>(dl.targetTimestamp);
+        }
+    }
+    if (self.onTick) self.onTick(ts, targetTs);
 }
 @end
 
@@ -303,6 +311,112 @@ struct MacApp {
     double avgRenderMs = 2.0;
     double lastTopmostMs = 0.0;
     int lastTargetHz = 60;
+
+    // Optional live frame-pacing trace logger (--trace-log <path> or CATCURSOR_TRACE_LOG)
+    struct LastFrameProfile {
+        double cursorMs = 0.0;
+        double catWorkMs = 0.0;
+        double catCommitMs = 0.0;
+        double totalMs = 0.0;
+        catmac::MacMetalSprite::FrameTiming metal{};
+        const char* state = "idle";
+    };
+    LastFrameProfile lastProf{};
+    bool enableProfile = false;
+    bool separateCursorFlush = false; // single atomic CoreAnimation commit per VSync avoids double WindowServer Mach IPC stalls!
+    std::ofstream traceFile;
+    double traceWinStartMs = 0.0;
+    double tracePrevTickMs = 0.0;
+    double tracePrevDlTs = 0.0;
+    std::vector<double> traceTickGaps;
+    std::vector<double> traceDlPeriods;
+    std::vector<double> traceMainMs;
+    int traceStutter12 = 0, traceStutter17 = 0, traceStutter25 = 0;
+    double traceSumCursor = 0.0, traceSumNextDraw = 0.0, traceSumWaitSched = 0.0;
+    double traceSumFx = 0.0, traceSumCommit = 0.0;
+
+    void openTraceLog(const std::string& path) {
+        if (path.empty()) return;
+        traceFile.open(path, std::ios::out | std::ios::trunc);
+        if (traceFile.is_open()) {
+            enableProfile = true;
+            traceFile << "# CatCursor live frame-pacing trace\n";
+            traceFile.flush();
+        }
+    }
+
+    void recordFrameTrace(double now, double dlTs, double dlTargetTs) {
+        if (!enableProfile) return;
+        double tickGap = (tracePrevTickMs > 0.0) ? (now - tracePrevTickMs) : 0.0;
+        tracePrevTickMs = now;
+        double dlPeriod = (dlTargetTs > dlTs && dlTs > 0.0) ? ((dlTargetTs - dlTs) * 1000.0) : 0.0;
+        double dlGap = (tracePrevDlTs > 0.0 && dlTs > tracePrevDlTs) ? ((dlTs - tracePrevDlTs) * 1000.0) : 0.0;
+        if (dlTs > 0.0) tracePrevDlTs = dlTs;
+
+        if (tickGap > 0.0) {
+            traceTickGaps.push_back(tickGap);
+            if (tickGap > 11.5) ++traceStutter12;
+            if (tickGap > 16.7) ++traceStutter17;
+            if (tickGap > 25.0) ++traceStutter25;
+        }
+        if (dlPeriod > 0.0) traceDlPeriods.push_back(dlPeriod);
+        traceMainMs.push_back(lastProf.totalMs);
+        traceSumCursor += lastProf.cursorMs;
+        traceSumNextDraw += lastProf.metal.nextDrawableMs;
+        traceSumWaitSched += lastProf.metal.waitSchedMs;
+        traceSumFx += lastProf.metal.fxMs;
+        traceSumCommit += lastProf.catCommitMs;
+
+        if (traceFile.is_open() && (tickGap > 12.0 || lastProf.totalMs > 5.0)) {
+            char line[384];
+            std::snprintf(line, sizeof(line),
+                          "[STUTTER t=%.0fms] gap=%.2fms dlGap=%.2fms dlPeriod=%.2fms main=%.2fms "
+                          "(cur=%.2f nextD=%.2f enc=%.2f waitS=%.2f pres=%.2f fx=%.2f commit=%.2f) "
+                          "state=%s targetHz=%d monHz=%d metal=%d sync=%d",
+                          now, tickGap, dlGap, dlPeriod, lastProf.totalMs,
+                          lastProf.cursorMs, lastProf.metal.nextDrawableMs, lastProf.metal.encodeMs,
+                          lastProf.metal.waitSchedMs, lastProf.metal.presentMs, lastProf.metal.fxMs,
+                          lastProf.catCommitMs, lastProf.state ? lastProf.state : "?",
+                          lastTargetHz, monHz, metalActive ? 1 : 0,
+                          metalCatWin.presentsWithTransaction() ? 1 : 0);
+            traceFile << line << "\n";
+        }
+        if (traceWinStartMs == 0.0) traceWinStartMs = now;
+        if (traceFile.is_open() && (now - traceWinStartMs >= 2000.0) && !traceTickGaps.empty()) {
+            auto pct = [](std::vector<double> v, double p) {
+                if (v.empty()) return 0.0;
+                std::sort(v.begin(), v.end());
+                size_t idx = std::min(v.size() - 1, static_cast<size_t>(v.size() * p));
+                return v[idx];
+            };
+            double durSec = (now - traceWinStartMs) / 1000.0;
+            double fps = traceMainMs.size() / std::max(0.1, durSec);
+            double n = static_cast<double>(std::max<size_t>(1, traceMainMs.size()));
+            double sumMain = 0.0;
+            for (double m : traceMainMs) sumMain += m;
+            auto mem = catmac::queryProcessMemory();
+            char sum[448];
+            std::snprintf(sum, sizeof(sum),
+                          "[SUMMARY %.1fs] fps=%.1f frames=%zu stutters(>11.5ms=%d >16.7ms=%d >25ms=%d) "
+                          "gap(p50=%.2f p95=%.2f p99=%.2f max=%.2f) dlPer(p50=%.2f max=%.2f) "
+                          "main(avg=%.2f max=%.2f cur=%.2f waitS=%.2f fx=%.2f commit=%.2f) "
+                          "mem=%.1fMB targetHz=%d",
+                          durSec, fps, traceMainMs.size(), traceStutter12, traceStutter17, traceStutter25,
+                          pct(traceTickGaps, 0.50), pct(traceTickGaps, 0.95), pct(traceTickGaps, 0.99), pct(traceTickGaps, 1.0),
+                          pct(traceDlPeriods, 0.50), pct(traceDlPeriods, 1.0),
+                          sumMain / n, pct(traceMainMs, 1.0),
+                          traceSumCursor / n, traceSumWaitSched / n, traceSumFx / n, traceSumCommit / n,
+                          mem.physFootprintMB, lastTargetHz);
+            traceFile << sum << "\n";
+            traceFile.flush();
+            traceWinStartMs = now;
+            traceTickGaps.clear();
+            traceDlPeriods.clear();
+            traceMainMs.clear();
+            traceStutter12 = traceStutter17 = traceStutter25 = 0;
+            traceSumCursor = traceSumNextDraw = traceSumWaitSched = traceSumFx = traceSumCommit = 0.0;
+        }
+    }
 
     bool useEnglish() const {
         return (langMode == LangMode::En) || (langMode == LangMode::Auto && !catmac::isSystemChinese());
@@ -1420,10 +1534,13 @@ struct MacApp {
                               catmac::rectsOverlapExpanded({hotCgX - 18.0, hotCgY - 18.0, hotCgX + 18.0, hotCgY + 18.0},
                                                            activeIme.bounds, 10.0);
 
-        // 1) Commit the floating cursor overlay IMMEDIATELY in its own flushed CoreAnimation transaction
-        // using the freshest hardware mouse position, BEFORE Metal/CPU cat rendering or pawprints,
-        // so cursor tracking stays razor-responsive and never stalls behind cat drawables!
-        if (!selfTest) {
+        // 1) Floating cursor overlay update (optional legacy 2-tx diagnostic mode only)
+        if (enableProfile) {
+            lastProf = {};
+            lastProf.state = p.state;
+        }
+        if (!selfTest && separateCursorFlush) {
+            double tCur0 = enableProfile ? catmac::nowMs() : 0.0;
             CGPoint freshCursorPt = catmac::currentMouseCgPoint();
             int activeResizeKind = resizeDragging ? std::max(0, dragResizeKind) : curSysCursor.resizeKind;
             uint8_t wandAlpha = imeOverlapWand ? 0 : 255;
@@ -1433,10 +1550,11 @@ struct MacApp {
                              freshCursorPt.x, freshCursorPt.y, backingScale, now, wandAlpha);
             [CATransaction commit];
             [CATransaction flush];
+            if (enableProfile) lastProf.cursorMs = catmac::nowMs() - tCur0;
         }
 
-        // 2) Batch cat, yarn, and pawprint updates into ONE atomic CoreAnimation transaction per VSync
-        // (with CAMetalLayer.presentsWithTransaction = YES, cat window origin and Metal pixels land on the exact same VSync!)
+        // 2) Batch cat, yarn, pawprints, and late-sampled cursor overlay into ONE atomic CoreAnimation transaction
+        // per VSync (single WindowServer Mach IPC + atomic presentsWithTransaction sync + freshest pointer coords!)
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
 
@@ -1479,7 +1597,8 @@ struct MacApp {
             metalCatWin.renderAndPresent(scene, p.pose, solved, opts, rig, &sharedScratch,
                                          idealX, idealY,
                                          monRect.left + idealX, monRect.top + idealY,
-                                         box.dipSize, box.dipSize, backingScale, presentAlpha);
+                                         box.dipSize, box.dipSize, backingScale, presentAlpha,
+                                         enableProfile ? &lastProf.metal : nullptr);
         } else {
             auto& ctx = catWin.canvas();
             ctx.resetState();
@@ -1561,7 +1680,24 @@ struct MacApp {
         }
         updatePawprints(now);
 
+        // Late-sample freshest hardware mouse position right before committing the single VSync transaction
+        // so cursor overlay latency is minimal without paying a second WindowServer Mach IPC roundtrip!
+        if (!selfTest && !separateCursorFlush) {
+            double tC2 = enableProfile ? catmac::nowMs() : 0.0;
+            CGPoint freshCursorPt = catmac::currentMouseCgPoint();
+            int activeResizeKind = resizeDragging ? std::max(0, dragResizeKind) : curSysCursor.resizeKind;
+            uint8_t wandAlpha = imeOverlapWand ? 0 : 255;
+            cursorMgr.update(dragging, cursorStyle, wandQx, wandQy, activeResizeKind,
+                             freshCursorPt.x, freshCursorPt.y, backingScale, now, wandAlpha);
+            if (enableProfile) lastProf.cursorMs = catmac::nowMs() - tC2;
+        }
+
+        double tCom0 = enableProfile ? catmac::nowMs() : 0.0;
         [CATransaction commit];
+        if (enableProfile) {
+            lastProf.catCommitMs = catmac::nowMs() - tCom0;
+            lastProf.totalMs = catmac::nowMs() - frameStartMs;
+        }
 
         if (now - lastTopmostMs > 2500.0 && !menuOpen) {
             lastTopmostMs = now;
@@ -2384,6 +2520,7 @@ int runRenderSamplesMetal(const std::string& outDir) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
 
         catmac::MacMetalSprite metalSprite;
         if (!metalSprite.initOffscreenOnly()) {
@@ -2525,6 +2662,7 @@ int runSelfTest() {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
 
         // 1) Zero GPU context check (no MetalKit / WebKit / JSC loaded)
         check(catmac::checkZeroGpuContextLoaded(), "Zero MetalKit/WebKit/JSC loaded (0 MiB VRAM software pipeline)");
@@ -2965,6 +3103,175 @@ int runBenchSingle(int seconds, bool useMetal, std::ofstream& log) {
     return 0;
 }
 
+int runDiagPacingMode(const char* label, int seconds, bool useMetal, bool syncTx, bool sepCursorFlush, bool simulateSleepFx) {
+    @autoreleasepool {
+        if (@available(macOS 14.0, *)) {
+            MacApp app;
+            app.selfTest = false;
+            app.preferMetal = useMetal;
+            app.coat = cat::CatCoat::Black;
+            app.sizeVal = 55;
+            app.fpsCap = 120;
+            app.cursorStyle = cat::CursorStyle::Dot;
+            app.showPawprints = false;
+            app.hideFromCapture = true;
+            app.autoPauseFullscreen = false;
+            app.enableProfile = true;
+            app.separateCursorFlush = sepCursorFlush;
+
+            NSInteger spriteLevel = kCGStatusWindowLevel + 1;
+            if (!app.initActiveCatWindow(spriteLevel) || !app.yarnWin.create(spriteLevel)) return 1;
+            if (useMetal) app.metalCatWin.setPresentsWithTransaction(syncTx);
+            app.cursorMgr.init(true);
+            app.applyCaptureVisibility();
+            app.updateMonitorFor(400.0, 400.0, true);
+            app.ensureController(400.0, 400.0, catmac::nowMs());
+            app.pollPointer(400.0, 400.0, catmac::nowMs());
+            app.renderFrame(catmac::nowMs()); // orders window on-screen so NSWindow displayLink attaches to display!
+
+            struct rusage ruStart{};
+            getrusage(RUSAGE_SELF, &ruStart);
+            double wallStart = catmac::nowMs();
+            double wallEnd = wallStart + seconds * 1000.0;
+
+            struct DiagData {
+                std::vector<double> tickGaps, dlGaps, dlPeriods, mainTimes;
+                std::vector<double> curTimes, nextDTimes, encTimes, waitSTimes, presTimes, fxTimes, comTimes;
+                double prevTick = 0.0;
+                double prevDlTs = 0.0;
+                double simAngle = 0.0;
+                int st12 = 0, st17 = 0, st25 = 0;
+                bool done = false;
+            } d;
+            d.tickGaps.reserve(seconds * 140);
+            d.dlGaps.reserve(seconds * 140);
+            d.dlPeriods.reserve(seconds * 140);
+            d.mainTimes.reserve(seconds * 140);
+
+            DiagData* dp = &d;
+            MacApp* appPtr = &app;
+            app.displayLinkTarget = [[CatDisplayLinkTarget alloc] init];
+            app.displayLinkTarget.onTick = ^(double dlTs, double dlTargetTs) {
+                double now = catmac::nowMs();
+                if (now >= wallEnd) {
+                    dp->done = true;
+                    return;
+                }
+                @autoreleasepool {
+                    if (dp->prevTick > 0.0) {
+                        double g = now - dp->prevTick;
+                        dp->tickGaps.push_back(g);
+                        if (g > 11.5) ++dp->st12;
+                        if (g > 16.7) ++dp->st17;
+                        if (g > 25.0) ++dp->st25;
+                    }
+                    dp->prevTick = now;
+                    if (dlTs > 0.0 && dlTargetTs > dlTs) {
+                        dp->dlPeriods.push_back((dlTargetTs - dlTs) * 1000.0);
+                    }
+                    if (dp->prevDlTs > 0.0 && dlTs > dp->prevDlTs) {
+                        dp->dlGaps.push_back((dlTs - dp->prevDlTs) * 1000.0);
+                    }
+                    if (dlTs > 0.0) dp->prevDlTs = dlTs;
+
+                    double mx = 400.0, my = 400.0;
+                    if (!simulateSleepFx) {
+                        // Fast 2000+ DIP/s figure-8 whip across screen
+                        dp->simAngle += 0.11;
+                        mx = appPtr->monRect.left + appPtr->viewW * 0.5 + std::cos(dp->simAngle) * 420.0;
+                        my = appPtr->monRect.top + appPtr->viewH * 0.5 + std::sin(dp->simAngle * 2.0) * 220.0;
+                    } else {
+                        mx = appPtr->monRect.left + 400.0;
+                        my = appPtr->monRect.top + 400.0;
+                    }
+                    appPtr->pollPointer(mx, my, now);
+                    if (simulateSleepFx && appPtr->ctrl && (now - wallStart) > 200.0) {
+                        appPtr->ctrl->meow(0.8); // activates frontFxLayer_ MEOW! bubble continuously
+                    }
+                    appPtr->renderFrame(now);
+                    appPtr->armNextTimer(now, CFAbsoluteTimeGetCurrent());
+
+                    dp->mainTimes.push_back(appPtr->lastProf.totalMs);
+                    dp->curTimes.push_back(appPtr->lastProf.cursorMs);
+                    dp->nextDTimes.push_back(appPtr->lastProf.metal.nextDrawableMs);
+                    dp->encTimes.push_back(appPtr->lastProf.metal.encodeMs);
+                    dp->waitSTimes.push_back(appPtr->lastProf.metal.waitSchedMs);
+                    dp->presTimes.push_back(appPtr->lastProf.metal.presentMs);
+                    dp->fxTimes.push_back(appPtr->lastProf.metal.fxMs);
+                    dp->comTimes.push_back(appPtr->lastProf.catCommitMs);
+                }
+            };
+            app.rebindDisplayLink();
+            app.armNextTimer(wallStart, CFAbsoluteTimeGetCurrent());
+
+            while (!d.done && catmac::nowMs() < wallEnd + 300.0) {
+                @autoreleasepool {
+                    NSEvent* ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                                     untilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]
+                                                        inMode:NSDefaultRunLoopMode
+                                                       dequeue:YES];
+                    if (ev) [NSApp sendEvent:ev];
+                }
+            }
+
+            double wallDurMs = std::max(1.0, catmac::nowMs() - wallStart);
+            struct rusage ruEnd{};
+            getrusage(RUSAGE_SELF, &ruEnd);
+            auto tvMs = [](const struct timeval& tv) { return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0; };
+            double cpuMs = (tvMs(ruEnd.ru_utime) - tvMs(ruStart.ru_utime)) +
+                           (tvMs(ruEnd.ru_stime) - tvMs(ruStart.ru_stime));
+            double cpuPct = cpuMs / wallDurMs * 100.0;
+            auto mem = catmac::queryProcessMemory();
+
+            app.shutdown();
+
+            auto pct = [](std::vector<double> v, double p) {
+                if (v.empty()) return 0.0;
+                std::sort(v.begin(), v.end());
+                return v[std::min(v.size() - 1, static_cast<size_t>(v.size() * p))];
+            };
+            auto avg = [](const std::vector<double>& v) {
+                if (v.empty()) return 0.0;
+                double s = 0.0;
+                for (double x : v) s += x;
+                return s / v.size();
+            };
+
+            double fps = d.mainTimes.size() / (wallDurMs / 1000.0);
+            std::printf("[DIAG %-18s] fps=%5.1f n=%3zu stut(>11.5=%2d >16.7=%2d >25=%2d) | "
+                        "gap(p50=%4.2f p95=%4.2f p99=%5.2f max=%5.2f) dlPer(p50=%4.2f max=%5.2f) | "
+                        "main(avg=%4.2f p95=%4.2f max=%5.2f) [cur=%4.2f nd=%4.2f enc=%4.2f waitS=%4.2f fx=%4.2f com=%4.2f] | "
+                        "cpu=%4.1f%% mem=%4.1fMB\n",
+                        label, fps, d.mainTimes.size(), d.st12, d.st17, d.st25,
+                        pct(d.tickGaps, 0.50), pct(d.tickGaps, 0.95), pct(d.tickGaps, 0.99), pct(d.tickGaps, 1.0),
+                        pct(d.dlPeriods, 0.50), pct(d.dlPeriods, 1.0),
+                        avg(d.mainTimes), pct(d.mainTimes, 0.95), pct(d.mainTimes, 1.0),
+                        avg(d.curTimes), avg(d.nextDTimes), avg(d.encTimes), avg(d.waitSTimes), avg(d.fxTimes), avg(d.comTimes),
+                        cpuPct, mem.physFootprintMB);
+            std::fflush(stdout);
+            return 0;
+        }
+        std::fprintf(stderr, "--diag-pacing requires macOS 14+\n");
+        return 1;
+    }
+}
+
+int runDiagPacing(int seconds) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
+        std::printf("=== Real CADisplayLink 120Hz Pacing Diagnostic (%ds/mode, fast whip + FX) ===\n", seconds);
+        runDiagPacingMode("metal_sync+2tx",    seconds, true,  true,  true,  false);
+        runDiagPacingMode("metal_sync+1tx",    seconds, true,  true,  false, false);
+        runDiagPacingMode("metal_async+1tx",   seconds, true,  false, false, false);
+        runDiagPacingMode("metal_sync+fx120",  seconds, true,  true,  false, true);
+        runDiagPacingMode("metal_async+fx120", seconds, true,  false, false, true);
+        runDiagPacingMode("cpu+1tx",           seconds, false, false, false, false);
+    }
+    return 0;
+}
+
 int runBench(int seconds, int mode) {
     // mode: 0 = compare CPU then Metal, 1 = CPU only, 2 = Metal only
     std::string logPath = catmac::getPortableDir() + "/bench_mac.log";
@@ -2973,6 +3280,7 @@ int runBench(int seconds, int mode) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
 
         if (mode == 0 || mode == 1) runBenchSingle(seconds, false, log);
         if (mode == 0 || mode == 2) runBenchSingle(seconds, true, log);
@@ -3015,7 +3323,19 @@ int runBench(int seconds, int mode) {
 @end
 
 int main(int argc, const char* argv[]) {
+    std::string traceLogPath;
+    if (const char* envTrace = std::getenv("CATCURSOR_TRACE_LOG")) {
+        if (*envTrace) traceLogPath = envTrace;
+    }
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--trace-log") == 0 && i + 1 < argc) {
+            traceLogPath = argv[++i];
+            continue;
+        }
+        if (std::strcmp(argv[i], "--diag-pacing") == 0) {
+            int sec = (i + 1 < argc) ? std::max(1, std::atoi(argv[i + 1])) : 3;
+            return runDiagPacing(sec);
+        }
         if (std::strcmp(argv[i], "--restore") == 0) {
             catmac::MacCursorManager::forceRestoreGlobal();
             return 0;
@@ -3064,6 +3384,7 @@ int main(int argc, const char* argv[]) {
         app.bgPollQueue = dispatch_queue_create("com.catcursor.bgpoll",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         app.loadPrefs();
+        if (!traceLogPath.empty()) app.openTraceLog(traceLogPath);
 
         // Ensure cursor is always restored even on SIGTERM / SIGINT
         signal(SIGTERM, SIG_IGN);
@@ -3150,7 +3471,7 @@ int main(int argc, const char* argv[]) {
         if (@available(macOS 14.0, *)) {
             app.displayLinkTarget = [[CatDisplayLinkTarget alloc] init];
             MacApp* appPtr = &app;
-            app.displayLinkTarget.onTick = ^{
+            app.displayLinkTarget.onTick = ^(double dlTs, double dlTargetTs) {
                 if (!appPtr || appPtr->suspended || appPtr->closing) return;
                 @autoreleasepool {
                     CFAbsoluteTime tickAbs = CFAbsoluteTimeGetCurrent();
@@ -3175,6 +3496,7 @@ int main(int argc, const char* argv[]) {
                     appPtr->pollPointer(pt.x, pt.y, now);
                     appPtr->renderFrame(now);
                     appPtr->armNextTimer(now, tickAbs);
+                    appPtr->recordFrameTrace(now, dlTs, dlTargetTs);
                 }
             };
             app.rebindDisplayLink();

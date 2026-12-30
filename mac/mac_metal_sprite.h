@@ -101,7 +101,7 @@ public:
         metalLayer.backgroundColor = nullptr;
         metalLayer.framebufferOnly = YES;
         metalLayer.displaySyncEnabled = NO;
-        metalLayer.presentsWithTransaction = YES;
+        metalLayer.presentsWithTransaction = presentsWithTransaction_ ? YES : NO;
         metalLayer.maximumDrawableCount = 3;
         metalLayer.colorspace = colorSpace_;
         metalLayer.actions = noActions;
@@ -244,6 +244,24 @@ public:
         lastAlpha_ = alpha;
     }
 
+    struct FrameTiming {
+        double originMs = 0.0;
+        double nextDrawableMs = 0.0;
+        double encodeMs = 0.0;
+        double waitSchedMs = 0.0;
+        double presentMs = 0.0;
+        double fxMs = 0.0;
+    };
+
+    void setPresentsWithTransaction(bool sync) {
+        presentsWithTransaction_ = sync;
+        if (metalLayer_) {
+            metalLayer_.presentsWithTransaction = sync ? YES : NO;
+        }
+    }
+
+    bool presentsWithTransaction() const { return presentsWithTransaction_; }
+
     // Renders the 3D SDF cat into CAMetalLayer and lazily composites 2D FX / clipNote overlays.
     bool renderAndPresent(const cat::CatMetalScene& scene,
                           const cat::CatPose& pose,
@@ -255,7 +273,8 @@ public:
                           double cgX, double cgY,
                           double dipW, double dipH,
                           double backingScale,
-                          uint8_t alpha = 255) {
+                          uint8_t alpha = 255,
+                          FrameTiming* timing = nullptr) {
         if (!panel_ || !rootLayer_ || !metalLayer_ || !pipelines_[0] || !cmdQueue_) return false;
 
         int physW = std::max(1, static_cast<int>(std::lround(dipW * backingScale)));
@@ -273,6 +292,7 @@ public:
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
 
+        double t0 = timing ? nowMs() : 0.0;
         if (sizeChanged) {
             [panel_ setFrame:targetFrame display:NO];
             CGRect bounds = CGRectMake(0, 0, targetFrame.size.width, targetFrame.size.height);
@@ -285,6 +305,7 @@ public:
             [panel_ setFrameOrigin:targetFrame.origin];
             lastFrame_.origin = targetFrame.origin;
         }
+        if (timing) timing->originMs = nowMs() - t0;
 
         if (backingScale > 0.0 && std::fabs(metalLayer_.contentsScale - backingScale) > 0.01) {
             metalLayer_.contentsScale = backingScale;
@@ -299,7 +320,10 @@ public:
 
         // 1) Encode & schedule Metal 3D SDF pass (zero per-frame MTLBuffer allocation!)
         @autoreleasepool {
+            double tDraw0 = timing ? nowMs() : 0.0;
             id<CAMetalDrawable> drawable = [metalLayer_ nextDrawable];
+            double tDraw1 = timing ? nowMs() : 0.0;
+            if (timing) timing->nextDrawableMs = tDraw1 - tDraw0;
             if (drawable) {
                 MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
                 rpd.colorAttachments[0].texture = drawable.texture;
@@ -315,35 +339,57 @@ public:
                 [enc setFragmentBytes:&scene length:sizeof(scene) atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
                 [enc endEncoding];
+                double tEnc1 = timing ? nowMs() : 0.0;
+                if (timing) timing->encodeMs = tEnc1 - tDraw1;
 
-                // Atomic CoreAnimation transaction sync: waitUntilScheduled (~0.1ms) ensures WindowServer
-                // applies panel setFrameOrigin: and the new Metal drawable on the exact same VSync.
-                [cmd commit];
-                [cmd waitUntilScheduled];
-                [drawable present];
+                if (presentsWithTransaction_) {
+                    [cmd commit];
+                    [cmd waitUntilScheduled];
+                    double tSched1 = timing ? nowMs() : 0.0;
+                    if (timing) timing->waitSchedMs = tSched1 - tEnc1;
+                    [drawable present];
+                    if (timing) timing->presentMs = nowMs() - tSched1;
+                } else {
+                    [cmd presentDrawable:drawable];
+                    [cmd commit];
+                    if (timing) timing->presentMs = nowMs() - tEnc1;
+                }
             }
         }
 
-        // 2) Lazy back 2D FX layer (only rendered when purr / orbiting stars / rear impact active)
+        // 2) Lazy back 2D FX layer (only rendered when purr / orbiting stars / rear impact active;
+        // throttled to 60Hz when stationary to halve CGBitmapContextCreateImage vm_copy/mmap kernel overhead)
+        double tFx0 = timing ? nowMs() : 0.0;
+        double fxNow = nowMs();
+        bool fastFx = (pose.fx.impactL > 0.01 || pose.fx.impactR > 0.01 || opts.clipNoteToss > 0.01);
         bool needBack = opts.fx && cat::CatRig::hasBackFx(pose);
         if (needBack) {
-            renderFxSublayer(true, pose, solved, opts, rig, sharedScratch,
-                             idealX, idealY, backingScale, physW, physH);
+            if (backFxLayer_.hidden || posChanged || sizeChanged || fastFx || (fxNow - backFxLastMs_) >= 15.5) {
+                renderFxSublayer(true, pose, solved, opts, rig, sharedScratch,
+                                 idealX, idealY, backingScale, physW, physH);
+                backFxLastMs_ = fxNow;
+            }
         } else if (!backFxLayer_.hidden) {
             backFxLayer_.hidden = YES;
             backFxLayer_.contents = nil;
+            backFxLastMs_ = 0.0;
         }
 
         // 3) Lazy front 2D FX + clipNote layer (only rendered when MEOW!/Zzz/hearts/stars/clipNote active)
         bool needFront = (opts.fx && cat::CatRig::hasFrontFx(pose, opts.clipNoteAlpha)) ||
                          (opts.clipNoteAlpha > 0.01);
         if (needFront) {
-            renderFxSublayer(false, pose, solved, opts, rig, sharedScratch,
-                             idealX, idealY, backingScale, physW, physH);
+            if (frontFxLayer_.hidden || posChanged || sizeChanged || fastFx || (fxNow - frontFxLastMs_) >= 15.5) {
+                renderFxSublayer(false, pose, solved, opts, rig, sharedScratch,
+                                 idealX, idealY, backingScale, physW, physH);
+                frontFxLastMs_ = fxNow;
+            }
         } else if (!frontFxLayer_.hidden) {
             frontFxLayer_.hidden = YES;
             frontFxLayer_.contents = nil;
+            frontFxLastMs_ = 0.0;
         }
+        if (timing) timing->fxMs = nowMs() - tFx0;
 
         if (alpha != lastAlpha_) {
             rootLayer_.opacity = static_cast<float>(alpha) / 255.0f;
@@ -734,16 +780,19 @@ private:
     uint32_t* backPixels_ = nullptr;
     cat::Canvas2D backCanvas_;
     int backW_ = 0, backH_ = 0;
+    double backFxLastMs_ = 0.0;
 
     CGContextRef frontCtx_ = nullptr;
     uint32_t* frontPixels_ = nullptr;
     cat::Canvas2D frontCanvas_;
     int frontW_ = 0, frontH_ = 0;
+    double frontFxLastMs_ = 0.0;
 
     NSInteger level_ = kCGStatusWindowLevel + 1;
     int w_ = 0, h_ = 0;
     bool visible_ = false;
     bool excludeCapture_ = false;
+    bool presentsWithTransaction_ = true;
     bool hasFrame_ = false;
     NSRect lastFrame_{};
     uint8_t lastAlpha_ = 255;

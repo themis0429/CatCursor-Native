@@ -189,19 +189,35 @@ inline float sdEll2D(float2 q, float2 c, float2 r) {
 __attribute__((noinline))
 float evalHeadSDF(float3 p, constant CatMetalScene& sc) {
     float dSkull = sdInvEllipsoid(p, sc.headCenter.xyz, sc.invSkull0.xyz, sc.invSkull1.xyz, sc.invSkull2.xyz);
-    float dEarL = 1e6f;
-    #pragma clang loop unroll(disable)
-    for (int i = 32; i < 36; ++i) {
-        dEarL = smin(dEarL, sdCapFast(p, sc.capsules[i].a.xyz, sc.capsules[i].b.xyz,
-                                      sc.capsules[i].a.w, sc.capsules[i].b.w) * 0.94f, 0.35f);
+    float dEar = 1e6f;
+    // Fast per-ear bounding sphere early-out skips 4 capsules when p is on chin/cheek/other side
+    float3 eLMid = 0.5f * (sc.capsules[32].a.xyz + sc.capsules[35].b.xyz);
+    float3 eLD = p - eLMid;
+    float eLBound = 0.5f * length(sc.capsules[35].b.xyz - sc.capsules[32].a.xyz) + max(sc.capsules[32].a.w, sc.capsules[32].b.w) + 3.5f;
+    float eLThresh = dSkull + eLBound + 4.0f;
+    if (dot(eLD, eLD) < eLThresh * eLThresh) {
+        float dEarL = 1e6f;
+        #pragma clang loop unroll(disable)
+        for (int i = 32; i < 36; ++i) {
+            dEarL = smin(dEarL, sdCapFast(p, sc.capsules[i].a.xyz, sc.capsules[i].b.xyz,
+                                          sc.capsules[i].a.w, sc.capsules[i].b.w) * 0.94f, 0.35f);
+        }
+        dEar = min(dEar, dEarL);
     }
-    float dEarR = 1e6f;
-    #pragma clang loop unroll(disable)
-    for (int i = 36; i < 40; ++i) {
-        dEarR = smin(dEarR, sdCapFast(p, sc.capsules[i].a.xyz, sc.capsules[i].b.xyz,
-                                      sc.capsules[i].a.w, sc.capsules[i].b.w) * 0.94f, 0.35f);
+    float3 eRMid = 0.5f * (sc.capsules[36].a.xyz + sc.capsules[39].b.xyz);
+    float3 eRD = p - eRMid;
+    float eRBound = 0.5f * length(sc.capsules[39].b.xyz - sc.capsules[36].a.xyz) + max(sc.capsules[36].a.w, sc.capsules[36].b.w) + 3.5f;
+    float eRThresh = min(dSkull, dEar) + eRBound + 4.0f;
+    if (dot(eRD, eRD) < eRThresh * eRThresh) {
+        float dEarR = 1e6f;
+        #pragma clang loop unroll(disable)
+        for (int i = 36; i < 40; ++i) {
+            dEarR = smin(dEarR, sdCapFast(p, sc.capsules[i].a.xyz, sc.capsules[i].b.xyz,
+                                          sc.capsules[i].a.w, sc.capsules[i].b.w) * 0.94f, 0.35f);
+        }
+        dEar = min(dEar, dEarR);
     }
-    return smin(dSkull, min(dEarL, dEarR), sc.invSkull0.w * 0.82f);
+    return smin(dSkull, dEar, sc.invSkull0.w * 0.82f);
 }
 
 __attribute__((noinline))
@@ -229,6 +245,15 @@ float evalBodyLegsSDF(float3 p, constant CatMetalScene& sc) {
     #pragma clang loop unroll(disable)
     for (int l = 0; l < 4; ++l) {
         int base = 8 + l * 3;
+        // Fast per-leg sphere bound skips 3 capsules + sdFoot for distant legs (~65% skip rate!)
+        float3 hip = sc.capsules[base].a.xyz;
+        float3 ftc = sc.feet[l].center.xyz;
+        float3 lMid = 0.5f * (hip + ftc);
+        float3 lD = p - lMid;
+        float lRad = 0.5f * length(ftc - hip) + 17.0f;
+        float lThresh = max(dRes, 0.0f) + legMelt + lRad;
+        if (dot(lD, lD) >= lThresh * lThresh) continue;
+
         float dL = sdFoot(p, sc.feet[l]);
         float dSeg = 1e6f;
         #pragma clang loop unroll(disable)
@@ -245,29 +270,29 @@ float evalBodyLegsSDF(float3 p, constant CatMetalScene& sc) {
 }
 
 __attribute__((noinline))
-float mapCat(float3 p, constant CatMetalScene& sc) {
-    float dHeadB = length(p - sc.headBound.xyz) - sc.headBound.w;
-    float dBodyB = length(p - sc.bodyBound.xyz) - sc.bodyBound.w;
-    float dTailB = length(p - sc.tailBound.xyz) - sc.tailBound.w;
+float mapCatMasked(float3 p, constant CatMetalScene& sc, uint groupMask) {
+    float dHeadB = ((groupMask & 1u) != 0u) ? (length(p - sc.headBound.xyz) - sc.headBound.w) : 1e6f;
+    float dBodyB = ((groupMask & 2u) != 0u) ? (length(p - sc.bodyBound.xyz) - sc.bodyBound.w) : 1e6f;
+    float dTailB = ((groupMask & 4u) != 0u) ? (length(p - sc.tailBound.xyz) - sc.tailBound.w) : 1e6f;
 
     float minB = min(dHeadB, min(dBodyB, dTailB));
-    if (minB > 14.0f) return minB;
+    if (minB > 12.0f) return minB;
 
     float dMain = 1e6f;
     if (dHeadB <= dBodyB) {
-        if (dHeadB < 15.0f) dMain = evalHeadSDF(p, sc);
-        if (dBodyB < dMain + 6.0f) {
+        if (dHeadB < 12.5f) dMain = evalHeadSDF(p, sc);
+        if (dBodyB < dMain + 5.5f) {
             float dBL = evalBodyLegsSDF(p, sc);
             dMain = (dMain < 1e5f) ? smin(dBL, dMain, 4.0f) : dBL;
         }
     } else {
-        if (dBodyB < 15.0f) dMain = evalBodyLegsSDF(p, sc);
-        if (dHeadB < dMain + 6.0f) {
+        if (dBodyB < 12.5f) dMain = evalBodyLegsSDF(p, sc);
+        if (dHeadB < dMain + 5.5f) {
             float dH = evalHeadSDF(p, sc);
             dMain = (dMain < 1e5f) ? smin(dMain, dH, 4.0f) : dH;
         }
     }
-    if (dTailB < dMain + 5.5f) {
+    if (dTailB < dMain + 5.0f) {
         float dTailRoot = min(sdCapFast(p, sc.capsules[20].a.xyz, sc.capsules[20].b.xyz,
                                         sc.capsules[20].a.w, sc.capsules[20].b.w),
                               sdCapFast(p, sc.capsules[21].a.xyz, sc.capsules[21].b.xyz,
@@ -286,6 +311,22 @@ float mapCat(float3 p, constant CatMetalScene& sc) {
         }
     }
     return dMain;
+}
+
+inline float mapCat(float3 p, constant CatMetalScene& sc) {
+    return mapCatMasked(p, sc, 7u);
+}
+
+inline bool intersectRaySphere(float3 ro, float3 rd, float3 c, float R,
+                               thread float& outT0, thread float& outT1) {
+    float3 oc = ro - c;
+    float b = dot(oc, rd);
+    float disc = b * b - (dot(oc, oc) - R * R);
+    if (disc < 0.0f) return false;
+    float s = sqrt(disc);
+    outT0 = -b - s;
+    outT1 = -b + s;
+    return outT1 > 0.0f;
 }
 
 // Detailed unblended part classification (evaluated ONCE per surface hit, not during march!)
@@ -1127,15 +1168,36 @@ fragment half4 catFragment(VSOut in [[stage_in]],
         tMin = max(tMin, max(min(ty1, ty2), min(tz1, tz2)));
         tMax = min(tMax, min(max(ty1, ty2), max(tz1, tz2)));
 
+        // Analytical 3-sphere ray culling & tight [tMin, tMax] interval clipping:
+        // Skips 100% of empty quad corners (0 steps!) and excludes irrelevant SDF groups per ray!
+        float spherePad = max(wantOutline ? (outlineIso + 2.8f) : (pxToRig * 1.6f + 2.8f), 5.5f);
+        uint groupMask = 0u;
+        float sMin = 1e9f;
+        float sMax = -1e9f;
+        float st0, st1;
+        if (intersectRaySphere(ro, rd, sc.headBound.xyz, sc.headBound.w + spherePad, st0, st1)) {
+            groupMask |= 1u; sMin = min(sMin, st0); sMax = max(sMax, st1);
+        }
+        if (intersectRaySphere(ro, rd, sc.bodyBound.xyz, sc.bodyBound.w + spherePad, st0, st1)) {
+            groupMask |= 2u; sMin = min(sMin, st0); sMax = max(sMax, st1);
+        }
+        if (intersectRaySphere(ro, rd, sc.tailBound.xyz, sc.tailBound.w + spherePad, st0, st1)) {
+            groupMask |= 4u; sMin = min(sMin, st0); sMax = max(sMax, st1);
+        }
+        if (groupMask != 0u) {
+            tMin = max(tMin, sMin);
+            tMax = min(tMax, sMax);
+        }
+
         float t = tMin;
         float bestT = tMin;
         float bestStep = 2.0f;
         float prevD = 1e6f;
 
-        if (tMin < tMax && rigXY.x >= sc.sceneAabbMin.x && rigXY.x <= sc.sceneAabbMax.x) {
-            for (int step = 0; step < 64; ++step) {
+        if (groupMask != 0u && tMin < tMax && rigXY.x >= sc.sceneAabbMin.x && rigXY.x <= sc.sceneAabbMax.x) {
+            for (int step = 0; step < 56; ++step) {
                 float3 p = ro + rd * t;
-                float d = mapCat(p, sc);
+                float d = mapCatMasked(p, sc, groupMask);
                 if (d < minD) {
                     minD = d;
                     bestT = t;
@@ -1146,16 +1208,16 @@ fragment half4 catFragment(VSOut in [[stage_in]],
                     hit = true;
                     break;
                 }
-                float minStep = (d > prevD) ? 0.85f : 0.20f;
+                float minStep = (d > prevD) ? 1.10f : 0.18f;
                 prevD = d;
-                t += max(d * 0.92f, minStep);
+                t += max(d * 0.95f, minStep);
                 if (t > tMax) break;
             }
         }
 
         if (hit) {
             pHit = ro + rd * t;
-            hitD = mapCat(pHit, sc);
+            hitD = mapCatMasked(pHit, sc, groupMask);
             nHit = calcNormal(pHit, hitD, sc);
             ao = calcAO(pHit, nHit, sc);
             HitParts hp = evalHitParts(pHit, sc);
@@ -1165,14 +1227,14 @@ fragment half4 catFragment(VSOut in [[stage_in]],
             c0 = half4(col, 1.0h);
         } else {
             float refineLimit = wantOutline ? (outlineIso + 2.2f) : (pxToRig * 1.6f + 2.2f);
-            if (minD < refineLimit) {
+            if (groupMask != 0u && minD < refineLimit) {
                 float lo = max(tMin, bestT - bestStep * 1.35f);
                 float hi = min(tMax, bestT + bestStep * 1.35f);
                 for (int it = 0; it < 3; ++it) {
                     float m1 = mix(lo, hi, 0.3333f);
                     float m2 = mix(lo, hi, 0.6667f);
-                    float d1 = mapCat(ro + rd * m1, sc);
-                    float d2 = mapCat(ro + rd * m2, sc);
+                    float d1 = mapCatMasked(ro + rd * m1, sc, groupMask);
+                    float d2 = mapCatMasked(ro + rd * m2, sc, groupMask);
                     if (d1 < minD) { minD = d1; bestT = m1; }
                     if (d2 < minD) { minD = d2; bestT = m2; }
                     if (d1 < d2) hi = m2;
