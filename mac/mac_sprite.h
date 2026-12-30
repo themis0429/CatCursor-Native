@@ -246,12 +246,15 @@ public:
     // Present Canvas2D's rendered CPU buffer onto the floating panel.
     bool present(double cgX, double cgY, double dipW, double dipH, double backingScale, uint8_t alpha = 255) {
         if (!panel_ || !layer_ || !bitmapCtx_ || w_ <= 0 || h_ <= 0) return false;
+        lastPresentedImg_ = nullptr;
         CGImageRef img = CGBitmapContextCreateImage(bitmapCtx_);
         if (!img) return false;
         bool ok = presentImageInternal(img, cgX, cgY, dipW, dipH, backingScale, alpha, true);
         CGImageRelease(img);
         return ok;
     }
+
+    void clearPresentedCache() { lastPresentedImg_ = nullptr; }
 
     // Present a pre-cached CGImageRef directly (zero per-frame rasterization; used for cursor bank).
     bool presentCachedImage(CGImageRef img, double cgX, double cgY, double dipW, double dipH,

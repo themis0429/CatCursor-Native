@@ -11,6 +11,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace catmac {
 
@@ -49,12 +50,22 @@ enum TrayCmd : NSInteger {
     CMD_FOLLOW_RESET      = 1051,
     CMD_FOLLOW_CLASSIC    = 1053,
     CMD_CHECK_UPDATES     = 1055,
+    CMD_OPEN_SKINS_DIR    = 1056,
     CMD_TOGGLE            = 1020,
     CMD_EXIT              = 1021,
+    CMD_SKIN_BASE         = 2000,
+};
+
+struct SkinMenuItem {
+    std::string id;
+    std::string title;
 };
 
 struct TrayMenuState {
     int coat = 2;              // 0=Black, 1=Orange, 2=Calico, 3=Jianzhou
+    std::string activeSkinId;  // empty = built-in 3D cat
+    std::string activeSkinTitle;
+    std::vector<SkinMenuItem> skins;
     int sizeVal = 78;          // 55, 78, 116
     int opacityPct = 100;      // 20..100 continuous custom opacity
     int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 3=LaserDot, 4=Dot
@@ -147,11 +158,25 @@ static NSMenuItem* makeSubmenu(NSString* title, NSArray<NSMenuItem*>* children) 
     BOOL en = st.isEnglish ? YES : NO;
 
     // Live status header (non-clickable small status readout)
+    bool hasSkin = !st.activeSkinId.empty();
+    NSString* skinTitle = hasSkin
+                              ? ([NSString stringWithUTF8String:st.activeSkinTitle.c_str()] ?: @"Skin")
+                              : nil;
     NSString* statusText = nil;
     if (st.userPaused) {
         statusText = en ? @"CatCursor · Paused" : @"猫猫光标 · 已暂停";
     } else if (st.autoPaused) {
         statusText = en ? @"CatCursor · Fullscreen Silent" : @"猫猫光标 · 全屏自动静默中";
+    } else if (hasSkin) {
+        if (st.liveFps > 0.5) {
+            statusText = [NSString stringWithFormat:(en ? @"%@ (2D) · %.1f fps (worst %.1f ms)"
+                                                        : @"%@ (2D) · %.1f fps (峰值 %.1f ms)"),
+                                                    skinTitle, st.liveFps, st.worstMs];
+        } else {
+            statusText = [NSString stringWithFormat:(en ? @"%@ · Animated Sprite"
+                                                        : @"%@ · 动画角色包"),
+                                                    skinTitle];
+        }
     } else if (st.liveFps > 0.5) {
         NSString* modeTag = st.useMetal ? @"Metal" : @"CPU";
         statusText = [NSString stringWithFormat:(en ? @"CatCursor (%@) · %.1f fps (worst %.1f ms)"
@@ -165,15 +190,33 @@ static NSMenuItem* makeSubmenu(NSString* title, NSArray<NSMenuItem*>* children) 
     [menu addItem:makeItem(statusText, 0, self, NO, NO)];
     [menu addItem:[NSMenuItem separatorItem]];
 
-    // Group 1: Appearance & Behavior cascading submenus (1:1 parity with Windows v1.1.4)
-    [menu addItem:makeSubmenu(en ? @"Cat Coat" : @"猫咪花色", @[
-        makeItem(en ? @"Black"    : @"黑猫",   catmac::CMD_COAT_BLACK,    self, st.coat == 0),
-        makeItem(en ? @"Orange"   : @"橘猫",   catmac::CMD_COAT_ORANGE,   self, st.coat == 1),
-        makeItem(en ? @"Calico"   : @"三花猫", catmac::CMD_COAT_CALICO,   self, st.coat == 2),
-        makeItem(en ? @"Jianzhou" : @"简州猫", catmac::CMD_COAT_JIANZHOU, self, st.coat == 3),
-    ])];
+    // Group 1: Character / Coat & Appearance submenus
+    {
+        NSMutableArray<NSMenuItem*>* charItems = [NSMutableArray array];
+        [charItems addObject:makeSectionHeader(en ? @"Built-in 3D Cats" : @"内置 3D 猫猫")];
+        [charItems addObject:makeItem(en ? @"Black"    : @"黑猫",   catmac::CMD_COAT_BLACK,    self, !hasSkin && st.coat == 0)];
+        [charItems addObject:makeItem(en ? @"Orange"   : @"橘猫",   catmac::CMD_COAT_ORANGE,   self, !hasSkin && st.coat == 1)];
+        [charItems addObject:makeItem(en ? @"Calico"   : @"三花猫", catmac::CMD_COAT_CALICO,   self, !hasSkin && st.coat == 2)];
+        [charItems addObject:makeItem(en ? @"Jianzhou" : @"简州猫", catmac::CMD_COAT_JIANZHOU, self, !hasSkin && st.coat == 3)];
+        [charItems addObject:[NSMenuItem separatorItem]];
+        [charItems addObject:makeSectionHeader(en ? @"Character Skins (GIF / PNG)" : @"动画角色包（GIF / PNG）")];
+        if (st.skins.empty()) {
+            [charItems addObject:makeItem(en ? @"Drop GIF/PNG folder into Skins…" : @"将 GIF/PNG 文件夹放入角色目录…",
+                                          0, self, NO, NO)];
+        } else {
+            for (size_t i = 0; i < st.skins.size(); ++i) {
+                NSString* sName = [NSString stringWithUTF8String:st.skins[i].title.c_str()] ?: @"Skin";
+                BOOL checked = hasSkin && (st.activeSkinId == st.skins[i].id);
+                [charItems addObject:makeItem(sName, catmac::CMD_SKIN_BASE + static_cast<NSInteger>(i), self, checked)];
+            }
+        }
+        [charItems addObject:[NSMenuItem separatorItem]];
+        [charItems addObject:makeItem(en ? @"Open Skins Folder…" : @"打开角色文件夹…",
+                                      catmac::CMD_OPEN_SKINS_DIR, self, NO)];
+        [menu addItem:makeSubmenu(en ? @"Character & Coat" : @"角色与花色", charItems)];
+    }
 
-    [menu addItem:makeSubmenu(en ? @"Cat Size" : @"猫咪尺寸", @[
+    [menu addItem:makeSubmenu(en ? @"Size" : @"角色尺寸", @[
         makeItem(en ? @"Small"  : @"小", catmac::CMD_SIZE_SMALL,  self, st.sizeVal == 55),
         makeItem(en ? @"Medium" : @"中", catmac::CMD_SIZE_MEDIUM, self, st.sizeVal == 78),
         makeItem(en ? @"Large"  : @"大", catmac::CMD_SIZE_LARGE,  self, st.sizeVal == 116),

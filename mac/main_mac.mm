@@ -15,6 +15,7 @@
 
 #include "mac_sprite.h"
 #include "mac_metal_sprite.h"
+#include "mac_sprite_pack.h"
 #include "mac_cursor.h"
 #include "mac_system.h"
 #include "mac_menu.h"
@@ -176,6 +177,9 @@ struct MacApp {
     cat::CatRig rig;
     std::unique_ptr<cat::CatController> ctrl;
     cat::YarnBall yarn;
+    std::vector<catmac::SkinMeta> availableSkins;
+    std::string activeSkinId;
+    catmac::MacSpritePack spritePack;
 
     // Input plumbing
     MouseRing mouseRing;
@@ -479,6 +483,15 @@ struct MacApp {
         int sp = 0; if (f >> sp && (sp == 0 || sp == 1)) showPawprints = (sp != 0);
         int pp = 1; if (f >> pp && (pp == 0 || pp == 1)) showPawPads = (pp != 0);
         int rm = 1; if (f >> rm && (rm == 0 || rm == 1)) preferMetal = (rm != 0);
+        std::string skLine;
+        std::getline(f, skLine); // finish line 15
+        if (std::getline(f, skLine)) {
+            while (!skLine.empty() && (skLine.back() == '\r' || skLine.back() == ' ' || skLine.back() == '\t')) skLine.pop_back();
+            while (!skLine.empty() && (skLine.front() == ' ' || skLine.front() == '\t')) skLine.erase(skLine.begin());
+            activeSkinId = (skLine == "-" ? std::string() : skLine);
+        } else {
+            activeSkinId.clear();
+        }
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
@@ -498,7 +511,8 @@ struct MacApp {
           << static_cast<int>(followSpeed) << "\n"
           << (showPawprints ? 1 : 0) << "\n"
           << (showPawPads ? 1 : 0) << "\n"
-          << (preferMetal ? 1 : 0) << "\n";
+          << (preferMetal ? 1 : 0) << "\n"
+          << (activeSkinId.empty() ? "-" : activeSkinId) << "\n";
         f.flush();
         return f.good();
     }
@@ -548,6 +562,9 @@ struct MacApp {
                 showPawPads = [ud boolForKey:@"CatCursor.ShowPawPads"];
             if ([ud objectForKey:@"CatCursor.RenderMode"])
                 preferMetal = ([ud integerForKey:@"CatCursor.RenderMode"] != 0);
+            NSString* sk = [ud stringForKey:@"CatCursor.SkinId"];
+            if (sk && sk.length > 0 && ![sk isEqualToString:@"-"]) activeSkinId = sk.UTF8String;
+            else activeSkinId.clear();
             catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
             return true;
         }
@@ -572,6 +589,8 @@ struct MacApp {
             [ud setBool:showPawprints forKey:@"CatCursor.ShowPawprints"];
             [ud setBool:showPawPads forKey:@"CatCursor.ShowPawPads"];
             [ud setInteger:(preferMetal ? 1 : 0) forKey:@"CatCursor.RenderMode"];
+            [ud setObject:[NSString stringWithUTF8String:(activeSkinId.empty() ? "-" : activeSkinId.c_str())]
+                   forKey:@"CatCursor.SkinId"];
             [ud synchronize];
         }
     }
@@ -613,8 +632,52 @@ struct MacApp {
         else catWin.hide(freeBuf);
     }
 
+    bool usingSkin() const { return !activeSkinId.empty() && spritePack.isLoaded(); }
+
+    void refreshAvailableSkins() {
+        availableSkins = catmac::MacSpritePack::discoverSkins();
+    }
+
+    const catmac::SkinMeta* findSkinMeta(const std::string& id) const {
+        for (const auto& m : availableSkins) {
+            if (m.id == id) return &m;
+        }
+        return nullptr;
+    }
+
+    bool ensureActiveSkinLoaded() {
+        if (activeSkinId.empty()) {
+            spritePack.unload();
+            catWin.clearPresentedCache();
+            return false;
+        }
+        const catmac::SkinMeta* meta = findSkinMeta(activeSkinId);
+        if (!meta) {
+            refreshAvailableSkins();
+            meta = findSkinMeta(activeSkinId);
+        }
+        if (!meta) {
+            activeSkinId.clear();
+            spritePack.unload();
+            catWin.clearPresentedCache();
+            return false;
+        }
+        SpriteBox box = spriteBoxForSize(sizeVal);
+        CGColorSpaceRef cs = catmac::MacLayeredSprite::copyDisplayColorSpace(activeCatPanel(), curDisplayId);
+        bool ok = spritePack.load(*meta, static_cast<int>(std::lround(box.dipSize)), sizeVal, backingScale, cs);
+        if (cs) CGColorSpaceRelease(cs);
+        catWin.clearPresentedCache();
+        if (!ok) {
+            activeSkinId.clear();
+            spritePack.unload();
+            return false;
+        }
+        return true;
+    }
+
     bool initActiveCatWindow(NSInteger spriteLevel) {
-        if (preferMetal && metalAvailable) {
+        bool wantMetal = activeSkinId.empty() && preferMetal && metalAvailable;
+        if (wantMetal) {
             if (metalCatWin.create(spriteLevel)) {
                 metalActive = true;
                 metalCatWin.setExcludeFromCapture(hideFromCapture);
@@ -650,27 +713,91 @@ struct MacApp {
         }
     }
 
-    void switchRenderBackend(bool wantMetal) {
-        if (wantMetal && !metalAvailable) return;
-        preferMetal = wantMetal;
-        savePrefs();
+    void swapActiveCatWindow(bool wantMetal) {
         if (wantMetal == metalActive) return;
-
         NSInteger curLvl = activeCatLevel();
         if (metalActive) metalCatWin.destroy();
         else catWin.destroy();
 
         if (!initActiveCatWindow(curLvl)) return;
-        updateSpriteSizes();
         yarnZState = 0;
         budgetThrottled = false;
         avgRenderMs = 2.0;
         rebindDisplayLink();
+    }
+
+    void switchRenderBackend(bool wantMetal) {
+        if (wantMetal && !metalAvailable) return;
+        preferMetal = wantMetal;
+        savePrefs();
+        if (!activeSkinId.empty()) return; // takes effect when switching back to a built-in 3D cat
+        if (wantMetal == metalActive) return;
+
+        swapActiveCatWindow(wantMetal);
+        updateSpriteSizes();
 
         if (!suspended && !closing) {
             double now = catmac::nowMs();
             renderFrame(now);
             armNextTimer(now);
+        }
+    }
+
+    void selectCustomSkin(const std::string& skinId) {
+        if (skinId.empty()) return;
+        if (!findSkinMeta(skinId)) refreshAvailableSkins();
+        if (!findSkinMeta(skinId)) return;
+
+        activeSkinId = skinId;
+        if (metalActive) {
+            swapActiveCatWindow(false);
+        }
+        catWin.releaseSurface();
+        if (!ensureActiveSkinLoaded()) {
+            selectBuiltInCoat(coat);
+            return;
+        }
+        clearPawprints(true);
+        savePrefs();
+        if (!suspended && !closing) {
+            double now = catmac::nowMs();
+            renderFrame(now);
+            armNextTimer(now);
+        }
+    }
+
+    void selectBuiltInCoat(cat::CatCoat c) {
+        coat = c;
+        bool wasSkin = !activeSkinId.empty() || spritePack.isLoaded();
+        activeSkinId.clear();
+        spritePack.unload();
+        catWin.clearPresentedCache();
+        if (wasSkin) {
+            bool wantMetal = preferMetal && metalAvailable;
+            if (wantMetal != metalActive) {
+                swapActiveCatWindow(wantMetal);
+            }
+            updateSpriteSizes();
+            if (showPawprints) prewarmPawprints();
+        }
+        savePrefs();
+        if (!suspended && !closing) {
+            double now = catmac::nowMs();
+            renderFrame(now);
+            armNextTimer(now);
+        }
+    }
+
+    void openSkinsFolder() {
+        @autoreleasepool {
+            std::string dir = catmac::MacSpritePack::userSkinsDir();
+            NSString* nsDir = [NSString stringWithUTF8String:dir.c_str()];
+            if (!nsDir) return;
+            [[NSFileManager defaultManager] createDirectoryAtPath:nsDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:nsDir]];
         }
     }
 
@@ -755,7 +882,7 @@ struct MacApp {
     }
 
     void prewarmPawprints() {
-        if (!showPawprints || selfTest) return;
+        if (!showPawprints || usingSkin() || selfTest) return;
         NSInteger pawLevel = std::max<NSInteger>(1, activeCatLevel() - 1);
         for (auto& slot : pawPool) {
             if (!slot.win.panel()) {
@@ -929,7 +1056,20 @@ struct MacApp {
         SpriteBox box = spriteBoxForSize(sizeVal);
         int physCat = std::max(64, static_cast<int>(std::lround(box.dipSize * backingScale)));
         yarnWin.canvas().setScratch(&sharedScratch);
-        if (metalActive) {
+        if (!activeSkinId.empty()) {
+            if (ensureActiveSkinLoaded()) {
+                catWin.releaseSurface();
+            } else {
+                // Skin disappeared on disk -> recover gracefully back to built-in 3D cat
+                bool wantMetal = preferMetal && metalAvailable;
+                if (wantMetal != metalActive) swapActiveCatWindow(wantMetal);
+                if (metalActive) metalCatWin.ensureSize(physCat, physCat);
+                else {
+                    catWin.canvas().setScratch(&sharedScratch);
+                    catWin.ensureSize(physCat, physCat);
+                }
+            }
+        } else if (metalActive) {
             metalCatWin.ensureSize(physCat, physCat);
         } else {
             catWin.canvas().setScratch(&sharedScratch);
@@ -1179,6 +1319,7 @@ struct MacApp {
         textSelecting = false;
         suppressYarnThisDrag = false;
         ctrl->press(cat::PawSide::Left, dipX, dipY, now);
+        if (usingSkin()) spritePack.onPointerClick(now);
     }
 
     void handleMouseEvents(double now) {
@@ -1215,12 +1356,14 @@ struct MacApp {
                     prevRightBtnDown = true;
                     cursorMgr.onMouseClick(now);
                     ctrl->press(cat::PawSide::Right, dipX, dipY, now);
+                    if (usingSkin()) spritePack.onPointerClick(now);
                     break;
                 case MouseEvKind::MiddleDown:
                     lastHookClickMs = now;
                     prevMiddleBtnDown = true;
                     cursorMgr.onMouseClick(now);
                     ctrl->press(cat::PawSide::Both, dipX, dipY, now);
+                    if (usingSkin()) spritePack.onPointerClick(now);
                     break;
                 case MouseEvKind::Scroll:
                     ctrl->scroll(ev.dx, ev.dy, now);
@@ -1258,6 +1401,7 @@ struct MacApp {
                 ensureController(dipX, dipY, now);
                 cursorMgr.onMouseClick(now);
                 ctrl->press(cat::PawSide::Right, dipX, dipY, now);
+                if (usingSkin()) spritePack.onPointerClick(now);
             }
             prevRightBtnDown = rightDown;
 
@@ -1268,6 +1412,7 @@ struct MacApp {
                 ensureController(dipX, dipY, now);
                 cursorMgr.onMouseClick(now);
                 ctrl->press(cat::PawSide::Both, dipX, dipY, now);
+                if (usingSkin()) spritePack.onPointerClick(now);
             }
             prevMiddleBtnDown = midDown;
         }
@@ -1589,7 +1734,17 @@ struct MacApp {
         if (std::fabs(catAlpha - catAlphaTarget) < 0.6) catAlpha = catAlphaTarget;
         uint8_t presentAlpha = static_cast<uint8_t>(std::lround(std::clamp(catAlpha, 24.0, 255.0)));
 
-        if (metalActive) {
+        if (usingSkin()) {
+            double hopOffY = 0.0;
+            bool isDragPose = dragging || fileDragging || resizeDragging;
+            CGImageRef skinImg = spritePack.stepAndGetFrame(p, dt, now, isDragPose, hopOffY);
+            if (skinImg) {
+                double skinIdealX = std::round(p.x) - box.dipSize * 0.5;
+                double skinIdealY = std::round(p.y) - box.dipSize * spritePack.meta().anchorY + hopOffY;
+                catWin.presentCachedImage(skinImg, monRect.left + skinIdealX, monRect.top + skinIdealY,
+                                          box.dipSize, box.dipSize, backingScale, presentAlpha);
+            }
+        } else if (metalActive) {
             int physCat = std::max(64, static_cast<int>(std::lround(box.dipSize * backingScale)));
             cat::CatRig::SolvedRig solved = rig.solvePose(p.pose, coat);
             cat::CatMetalScene scene = cat::CatRig::packMetalScene(
@@ -1672,7 +1827,7 @@ struct MacApp {
         }
 
         // Scheme B real screen-anchored walking pawprints (spawn on exact touchdown, hardware-alpha fade)
-        if (showPawprints && p.footprintCount > 0 && !textSelecting && !typingActive && !imeOverlapCat) {
+        if (showPawprints && !usingSkin() && p.footprintCount > 0 && !textSelecting && !typingActive && !imeOverlapCat) {
             for (int fi = 0; fi < p.footprintCount; ++fi) {
                 const auto& fp = p.footprints[fi];
                 spawnPawprint(fp.x, fp.y, fp.angle, fp.scale, now);
@@ -1813,7 +1968,17 @@ struct MacApp {
 
     catmac::TrayMenuState getTrayMenuState() const {
         catmac::TrayMenuState st;
+        bool en = useEnglish();
         st.coat = static_cast<int>(coat);
+        st.activeSkinId = activeSkinId;
+        if (!activeSkinId.empty()) {
+            const catmac::SkinMeta* m = findSkinMeta(activeSkinId);
+            st.activeSkinTitle = m ? m->displayName(en) : activeSkinId;
+        }
+        st.skins.reserve(availableSkins.size());
+        for (const auto& m : availableSkins) {
+            st.skins.push_back({m.id, m.displayName(en)});
+        }
         st.sizeVal = sizeVal;
         st.opacityPct = opacityPct;
         st.cursorStyle = static_cast<int>(cursorStyle);
@@ -1821,7 +1986,7 @@ struct MacApp {
         st.followSpeed = static_cast<int>(followSpeed);
         st.fpsCap = fpsCap;
         st.langMode = static_cast<int>(langMode);
-        st.isEnglish = useEnglish();
+        st.isEnglish = en;
         st.autoPauseFs = autoPauseFullscreen;
         st.funAnims = funAnimations;
         st.showPawPads = showPawPads;
@@ -1832,7 +1997,7 @@ struct MacApp {
         st.userPaused = userPaused;
         st.autoPaused = autoPaused;
         st.eventTapActive = eventTapRunning;
-        st.useMetal = metalActive;
+        st.useMetal = activeSkinId.empty() ? metalActive : preferMetal;
         st.metalAvailable = metalAvailable;
         st.liveFps = lastLiveFps;
         st.worstMs = lastLiveWorstMs;
@@ -1840,14 +2005,22 @@ struct MacApp {
     }
 
     void handleCommand(NSInteger cmdId) {
+        if (cmdId >= catmac::CMD_SKIN_BASE) {
+            size_t idx = static_cast<size_t>(cmdId - catmac::CMD_SKIN_BASE);
+            if (idx < availableSkins.size()) {
+                selectCustomSkin(availableSkins[idx].id);
+            }
+            return;
+        }
         bool redrawNow = false;
         switch (cmdId) {
             case catmac::CMD_RENDER_METAL:  switchRenderBackend(true);  return;
             case catmac::CMD_RENDER_CPU:    switchRenderBackend(false); return;
-            case catmac::CMD_COAT_BLACK:    coat = cat::CatCoat::Black;    savePrefs(); redrawNow = true; break;
-            case catmac::CMD_COAT_ORANGE:   coat = cat::CatCoat::Orange;   savePrefs(); redrawNow = true; break;
-            case catmac::CMD_COAT_CALICO:   coat = cat::CatCoat::Calico;   savePrefs(); redrawNow = true; break;
-            case catmac::CMD_COAT_JIANZHOU: coat = cat::CatCoat::Jianzhou; savePrefs(); redrawNow = true; break;
+            case catmac::CMD_COAT_BLACK:    selectBuiltInCoat(cat::CatCoat::Black);    return;
+            case catmac::CMD_COAT_ORANGE:   selectBuiltInCoat(cat::CatCoat::Orange);   return;
+            case catmac::CMD_COAT_CALICO:   selectBuiltInCoat(cat::CatCoat::Calico);   return;
+            case catmac::CMD_COAT_JIANZHOU: selectBuiltInCoat(cat::CatCoat::Jianzhou); return;
+            case catmac::CMD_OPEN_SKINS_DIR: openSkinsFolder(); return;
             case catmac::CMD_SIZE_SMALL:    sizeVal = 55;  updateSpriteSizes(); savePrefs(); redrawNow = true; break;
             case catmac::CMD_SIZE_MEDIUM:   sizeVal = 78;  updateSpriteSizes(); savePrefs(); redrawNow = true; break;
             case catmac::CMD_SIZE_LARGE:    sizeVal = 116; updateSpriteSizes(); savePrefs(); redrawNow = true; break;
@@ -2169,6 +2342,7 @@ struct MacApp {
         cursorMgr.shutdown();
         trayMenu.destroy();
         clearPawprints(true);
+        spritePack.unload();
         yarnWin.destroy();
         metalCatWin.destroy();
         catWin.destroy();
@@ -2604,6 +2778,108 @@ int runRenderSamplesMetal(const std::string& outDir) {
     return 0;
 }
 
+int runRenderSamplesSkin(const std::string& skinId, const std::string& outDir) {
+    mkdir(outDir.c_str(), 0755);
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
+
+        auto skins = catmac::MacSpritePack::discoverSkins();
+        const catmac::SkinMeta* target = nullptr;
+        for (const auto& s : skins) {
+            if (s.id == skinId) { target = &s; break; }
+        }
+        if (!target) {
+            std::fprintf(stderr, "Skin '%s' not found (discovered %zu skins)\n", skinId.c_str(), skins.size());
+            return 1;
+        }
+        catmac::MacSpritePack pack;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        bool ok = pack.load(*target, 240, 78, 2.0, cs);
+        CGColorSpaceRelease(cs);
+        if (!ok) {
+            std::fprintf(stderr, "Failed to load skin '%s'\n", skinId.c_str());
+            return 1;
+        }
+
+        auto saveCgPng = [](CGImageRef img, const std::string& path) -> bool {
+            if (!img) return false;
+            NSString* ns = [NSString stringWithUTF8String:path.c_str()];
+            NSURL* url = [NSURL fileURLWithPath:ns];
+            CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
+                                                                        CFSTR("public.png"), 1, nullptr);
+            if (!dst) return false;
+            CGImageDestinationAddImage(dst, img, nullptr);
+            bool res = CGImageDestinationFinalize(dst);
+            CFRelease(dst);
+            return res;
+        };
+
+        auto clipNames = pack.loadedClipNames();
+        int cell = pack.physSize();
+        int cols = std::min<int>(4, std::max<int>(1, static_cast<int>(clipNames.size())));
+        int rows = (static_cast<int>(clipNames.size()) + cols - 1) / cols;
+        int sheetW = cols * cell;
+        int sheetH = rows * cell;
+        CGColorSpaceRef scs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGBitmapInfo bi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                          static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
+        CGContextRef sctx = CGBitmapContextCreate(nullptr, static_cast<size_t>(sheetW),
+                                                  static_cast<size_t>(sheetH), 8,
+                                                  static_cast<size_t>(sheetW) * 4, scs, bi);
+        CGColorSpaceRelease(scs);
+
+        if (sctx) {
+            // Subtle light checkerboard background on contact sheet to verify clean alpha & ground shadows
+            const int sq = 24;
+            for (int y = 0; y < sheetH; y += sq) {
+                for (int x = 0; x < sheetW; x += sq) {
+                    bool dark = (((x / sq) + (y / sq)) & 1) != 0;
+                    double v = dark ? 0.88 : 0.96;
+                    CGContextSetRGBFillColor(sctx, v, v, v, 1.0);
+                    CGContextFillRect(sctx, CGRectMake(x, y, sq, sq));
+                }
+            }
+        }
+
+        for (size_t i = 0; i < clipNames.size(); ++i) {
+            CGImageRef fr = pack.previewFrame(clipNames[i]);
+            if (!fr) continue;
+            saveCgPng(fr, outDir + "/" + clipNames[i] + ".png");
+            if (sctx) {
+                int col = static_cast<int>(i) % cols;
+                int row = static_cast<int>(i) / cols;
+                int gx = col * cell;
+                int gy = (rows - 1 - row) * cell;
+                CGContextDrawImage(sctx, CGRectMake(gx, gy, cell, cell), fr);
+                // Hairline cell divider + faint baseline mark at anchorY
+                CGContextSetRGBStrokeColor(sctx, 0.72, 0.72, 0.76, 0.6);
+                CGContextSetLineWidth(sctx, 2.0);
+                CGContextStrokeRect(sctx, CGRectMake(gx, gy, cell, cell));
+                double footY = gy + (1.0 - target->anchorY) * cell;
+                CGContextSetRGBStrokeColor(sctx, 0.95, 0.25, 0.25, 0.35);
+                CGContextSetLineWidth(sctx, 1.5);
+                CGContextMoveToPoint(sctx, gx + cell * 0.2, footY);
+                CGContextAddLineToPoint(sctx, gx + cell * 0.8, footY);
+                CGContextStrokePath(sctx);
+            }
+        }
+        if (sctx) {
+            CGImageRef sheetImg = CGBitmapContextCreateImage(sctx);
+            if (sheetImg) {
+                saveCgPng(sheetImg, outDir + "/_sheet.png");
+                CGImageRelease(sheetImg);
+            }
+            CGContextRelease(sctx);
+        }
+        std::printf("Rendered %zu clips + contact sheet for skin '%s' (%s) to %s\n",
+                    clipNames.size(), skinId.c_str(), target->nameZh.c_str(), outDir.c_str());
+        pack.unload();
+    }
+    return 0;
+}
+
 int runRenderCursors(const std::string& outPath) {
     constexpr int CELL = 180;
     constexpr int W = CELL * 3, H = CELL * 3;
@@ -2798,6 +3074,7 @@ int runSelfTest() {
         tmpApp.showPawprints = true;
         tmpApp.showPawPads = false;
         tmpApp.preferMetal = false;
+        tmpApp.activeSkinId = "shinchan";
         std::string tmpPref = "/tmp/catcursor_mac_selftest_prefs.txt";
         check(tmpApp.savePrefsToFile(tmpPref), "Preferences save to file");
         MacApp loaded;
@@ -2813,13 +3090,40 @@ int runSelfTest() {
               loaded.followSpeed == 180 &&
               loaded.showPawprints == true &&
               loaded.showPawPads == false &&
-              loaded.preferMetal == false,
+              loaded.preferMetal == false &&
+              loaded.activeSkinId == "shinchan",
               "Preferences reload round-trip");
         check(cat::compareSemVer("1.1.4", "v1.1.5") == -1 &&
               cat::compareSemVer("1.1.5", "v1.1.5") == 0 &&
               cat::extractTagFromReleaseUrl("https://github.com/Nemo-TuTu/CatCursor-Native/releases/tag/v1.2.0") == "v1.2.0",
               "SemVer update comparison & tag extraction");
         std::remove(tmpPref.c_str());
+
+        // 7a) Character Skin Pack discovery, alpha-cropped frame baking & 120Hz step check
+        {
+            auto skins = catmac::MacSpritePack::discoverSkins();
+            if (!skins.empty()) {
+                CGColorSpaceRef scs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                for (const auto& sk : skins) {
+                    catmac::MacSpritePack sp;
+                    bool okLoad = sp.load(sk, 240, 78, 2.0, scs);
+                    CGImageRef fr = okLoad ? sp.previewFrame("idle") : nullptr;
+                    bool okFrame = (fr != nullptr && CGImageGetWidth(fr) == 480 && CGImageGetHeight(fr) == 480);
+                    double hopY = 0.0;
+                    cat::CatController::FrameOut dummyOut{};
+                    dummyOut.state = "walk";
+                    dummyOut.scale = 0.78;
+                    dummyOut.pose.root.yaw = -1.2; // facing left -> exercises lazy flip cache
+                    CGImageRef walkFr = okLoad ? sp.stepAndGetFrame(dummyOut, 0.016, 100.0, false, hopY) : nullptr;
+                    char sbuf[144];
+                    std::snprintf(sbuf, sizeof(sbuf), "Skin '%s' load & step (%zu clips, 480x480 Retina)",
+                                  sk.id.c_str(), sp.loadedClipNames().size());
+                    check(okLoad && okFrame && walkFr != nullptr, sbuf);
+                    sp.unload();
+                }
+                CGColorSpaceRelease(scs);
+            }
+        }
 
         // 7b) Metal SDF packing, offscreen 4-coat rendering & panel capture-exclusion check
         {
@@ -3361,6 +3665,9 @@ int main(int argc, const char* argv[]) {
         if (std::strcmp(argv[i], "--render-samples-metal") == 0 && i + 1 < argc) {
             return runRenderSamplesMetal(argv[i + 1]);
         }
+        if (std::strcmp(argv[i], "--render-samples-skin") == 0 && i + 2 < argc) {
+            return runRenderSamplesSkin(argv[i + 1], argv[i + 2]);
+        }
         if (std::strcmp(argv[i], "--render-cursors") == 0 && i + 1 < argc) {
             return runRenderCursors(argv[i + 1]);
         }
@@ -3384,6 +3691,10 @@ int main(int argc, const char* argv[]) {
         app.bgPollQueue = dispatch_queue_create("com.catcursor.bgpoll",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         app.loadPrefs();
+        app.refreshAvailableSkins();
+        if (!app.activeSkinId.empty() && !app.findSkinMeta(app.activeSkinId)) {
+            app.activeSkinId.clear();
+        }
         if (!traceLogPath.empty()) app.openTraceLog(traceLogPath);
 
         // Ensure cursor is always restored even on SIGTERM / SIGINT
@@ -3445,6 +3756,9 @@ int main(int argc, const char* argv[]) {
             [&app](bool open) {
                 app.menuOpen = open;
                 app.cursorMgr.setMenuSuspended(open);
+                if (open) {
+                    app.refreshAvailableSkins();
+                }
                 if (open && (app.hasOrigin || app.dragging || app.yarnActive)) {
                     app.hasOrigin = false;
                     app.dragSeenHwDown = false;

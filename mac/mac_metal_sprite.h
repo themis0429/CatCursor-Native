@@ -661,7 +661,14 @@ private:
                     NSString* src = [NSString stringWithContentsOfFile:nsPath encoding:NSUTF8StringEncoding error:&err];
                     if (src && src.length > 0) {
                         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-                        opts.fastMathEnabled = YES;
+                        if (@available(macOS 15.0, *)) {
+                            opts.mathMode = MTLMathModeFast;
+                        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                            opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+                        }
                         id<MTLLibrary> lib = [device_ newLibraryWithSource:src options:opts error:&err];
                         if (lib) {
                             loadedMetallib_ = false;
