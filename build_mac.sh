@@ -54,12 +54,15 @@ done
 sips -z 512 512 "$BASE_PNG" --out "$ICONSET/icon_512x512.png" >/dev/null
 iconutil -c icns "$ICONSET" -o "$BUILD_DIR/AppIcon.icns"
 
-echo "==> Compiling Metal 3.2 SDF shader for host ($HOST_ARCH, macOS $MIN_MACOS, -O3 -ffast-math)..."
-rm -f "$BUILD_DIR/cat.air" "$BUILD_DIR/cat.metallib"
+echo "==> Compiling Metal 3.2 shaders (cat_shader + glb_shader -> cat.metallib, $HOST_ARCH, macOS $MIN_MACOS)..."
+rm -f "$BUILD_DIR/cat.air" "$BUILD_DIR/glb.air" "$BUILD_DIR/cat.metallib"
 if xcrun -sdk macosx metal -std=metal3.2 -O3 -ffast-math -Wall -Wextra \
      -mmacosx-version-min="$MIN_MACOS" \
      -c "$PROJ_DIR/mac/cat_shader.metal" -o "$BUILD_DIR/cat.air" && \
-   xcrun -sdk macosx metallib "$BUILD_DIR/cat.air" -o "$BUILD_DIR/cat.metallib"; then
+   xcrun -sdk macosx metal -std=metal3.2 -O3 -ffast-math -Wall -Wextra \
+     -mmacosx-version-min="$MIN_MACOS" \
+     -c "$PROJ_DIR/mac/glb_shader.metal" -o "$BUILD_DIR/glb.air" && \
+   xcrun -sdk macosx metallib "$BUILD_DIR/cat.air" "$BUILD_DIR/glb.air" -o "$BUILD_DIR/cat.metallib"; then
   echo "    Precompiled Metal library: $BUILD_DIR/cat.metallib"
 else
   echo "    [WARN] Offline MetalToolchain unavailable; will bundle cat_shader.metal for runtime compilation."
@@ -98,8 +101,12 @@ else
   cp "$PROJ_DIR/mac/cat_shader.metal" "$STAGED_APP/Contents/Resources/cat_shader.metal"
 fi
 if [[ -d "$DIST_DIR/skins" ]]; then
-  echo "==> Bundling local character skins from dist_mac/skins/..."
+  echo "==> Bundling local 2D character skins from dist_mac/skins/..."
   ditto "$DIST_DIR/skins" "$STAGED_APP/Contents/Resources/skins"
+fi
+if [[ -d "$DIST_DIR/models" ]]; then
+  echo "==> Bundling local 3D GLB models from dist_mac/models/..."
+  ditto "$DIST_DIR/models" "$STAGED_APP/Contents/Resources/models"
 fi
 
 cat > "$STAGED_APP/Contents/Info.plist" <<EOF

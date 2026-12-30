@@ -8,6 +8,7 @@
 
 #include "../src/canvas2d.h"
 #include "../src/cat_rig.h"
+#include "mac_glb_engine.h"
 #include "mac_sprite.h"
 #include "mac_system.h"
 
@@ -583,10 +584,167 @@ public:
         return true;
     }
 
+    // Renders an animated 3D GLB/VRM character into the existing CAMetalLayer (shared panel, VSync & IME plumbing).
+    bool renderAndPresentGlb(MacGlbEngine& glb,
+                             double cgX, double cgY,
+                             double dipW, double dipH,
+                             double backingScale,
+                             int sizeVal,
+                             uint8_t alpha = 255) {
+        if (!panel_ || !rootLayer_ || !metalLayer_ || !ready() || !glb.isLoaded()) return false;
+
+        int physW = std::max(1, static_cast<int>(std::lround(dipW * backingScale)));
+        int physH = std::max(1, static_cast<int>(std::lround(dipH * backingScale)));
+        ensureSize(physW, physH);
+
+        NSRect targetFrame = cgToAppKitRect(cgX, cgY, dipW, dipH);
+        bool posChanged = (!hasFrame_ ||
+                           std::fabs(targetFrame.origin.x - lastFrame_.origin.x) > 0.01 ||
+                           std::fabs(targetFrame.origin.y - lastFrame_.origin.y) > 0.01);
+        bool sizeChanged = (!hasFrame_ ||
+                            std::fabs(targetFrame.size.width - lastFrame_.size.width) > 0.01 ||
+                            std::fabs(targetFrame.size.height - lastFrame_.size.height) > 0.01);
+
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+
+        if (sizeChanged) {
+            [panel_ setFrame:targetFrame display:NO];
+            CGRect bounds = CGRectMake(0, 0, targetFrame.size.width, targetFrame.size.height);
+            backFxLayer_.frame = bounds;
+            metalLayer_.frame = bounds;
+            frontFxLayer_.frame = bounds;
+            lastFrame_ = targetFrame;
+            hasFrame_ = true;
+        } else if (posChanged) {
+            [panel_ setFrameOrigin:targetFrame.origin];
+            lastFrame_.origin = targetFrame.origin;
+        }
+
+        if (backingScale > 0.0 && std::fabs(lastBackingScale_ - backingScale) > 0.01) {
+            metalLayer_.contentsScale = backingScale;
+            backFxLayer_.contentsScale = backingScale;
+            frontFxLayer_.contentsScale = backingScale;
+            lastBackingScale_ = backingScale;
+        }
+        if (lastDrawableW_ != physW || lastDrawableH_ != physH) {
+            metalLayer_.drawableSize = CGSizeMake(static_cast<CGFloat>(physW), static_cast<CGFloat>(physH));
+            lastDrawableW_ = physW;
+            lastDrawableH_ = physH;
+        }
+
+        if (backFxShown_) {
+            backFxLayer_.hidden = YES;
+            backFxLayer_.contents = nil;
+            backFxShown_ = false;
+            backFxLastMs_ = 0.0;
+        }
+        if (frontFxShown_) {
+            frontFxLayer_.hidden = YES;
+            frontFxLayer_.contents = nil;
+            frontFxShown_ = false;
+            frontFxLastMs_ = 0.0;
+        }
+
+        @autoreleasepool {
+            id<CAMetalDrawable> drawable = [metalLayer_ nextDrawable];
+            if (drawable) {
+                id<MTLCommandBuffer> cmd = [cmdQueue_ commandBuffer];
+                if (glb.encodeInto(cmd, drawable.texture, physW, physH, backingScale, dipW, sizeVal)) {
+                    if (presentsWithTransaction_) {
+                        [cmd commit];
+                        [cmd waitUntilScheduled];
+                        [drawable present];
+                    } else {
+                        [cmd presentDrawable:drawable];
+                        [cmd commit];
+                    }
+                }
+            }
+        }
+
+        if (alpha != lastAlpha_) {
+            rootLayer_.opacity = static_cast<float>(alpha) / 255.0f;
+            lastAlpha_ = alpha;
+        }
+        if (!visible_) {
+            [panel_ orderFrontRegardless];
+            visible_ = true;
+        }
+
+        [CATransaction commit];
+        return true;
+    }
+
+    // Offscreen 3D GLB/VRM render into premultiplied BGRA32 buffer (for --render-samples-glb & --self-test).
+    bool renderOffscreenGlb(MacGlbEngine& glb,
+                            int physW, int physH,
+                            double backingScale,
+                            double boxDip,
+                            int sizeVal,
+                            std::vector<uint32_t>& outBgra) {
+        if (!ready() || !glb.isLoaded()) return false;
+        if (!offscreenTex_ || offscreenW_ != physW || offscreenH_ != physH) {
+            MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                            width:static_cast<NSUInteger>(physW)
+                                                                                           height:static_cast<NSUInteger>(physH)
+                                                                                        mipmapped:NO];
+            desc.usage = MTLTextureUsageRenderTarget;
+            desc.storageMode = MTLStorageModeShared;
+            offscreenTex_ = [device_ newTextureWithDescriptor:desc];
+            if (!offscreenTex_) return false;
+            offscreenW_ = physW;
+            offscreenH_ = physH;
+        }
+        @autoreleasepool {
+            id<MTLCommandBuffer> cmd = [cmdQueue_ commandBuffer];
+            if (!glb.encodeInto(cmd, offscreenTex_, physW, physH, backingScale, boxDip, sizeVal)) return false;
+            [cmd commit];
+            [cmd waitUntilCompleted];
+        }
+        outBgra.resize(static_cast<size_t>(physW) * static_cast<size_t>(physH));
+        [offscreenTex_ getBytes:outBgra.data()
+                    bytesPerRow:static_cast<NSUInteger>(physW) * 4
+                     fromRegion:MTLRegionMake2D(0, 0, static_cast<NSUInteger>(physW), static_cast<NSUInteger>(physH))
+                    mipmapLevel:0];
+        return true;
+    }
+
+    // Unthrottled GPU render benchmark for 3D GLB/VRM characters.
+    bool renderBenchGlb(MacGlbEngine& glb, int physW, int physH, double backingScale, double boxDip, int sizeVal, double& outGpuMs) {
+        outGpuMs = 0.0;
+        if (!ready() || !glb.isLoaded()) return false;
+        if (!benchTex_ || benchW_ != physW || benchH_ != physH) {
+            MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                            width:static_cast<NSUInteger>(physW)
+                                                                                           height:static_cast<NSUInteger>(physH)
+                                                                                        mipmapped:NO];
+            desc.usage = MTLTextureUsageRenderTarget;
+            desc.storageMode = MTLStorageModePrivate;
+            benchTex_ = [device_ newTextureWithDescriptor:desc];
+            if (!benchTex_) return false;
+            benchW_ = physW;
+            benchH_ = physH;
+        }
+        @autoreleasepool {
+            id<MTLCommandBuffer> cmd = [cmdQueue_ commandBuffer];
+            if (!glb.encodeInto(cmd, benchTex_, physW, physH, backingScale, boxDip, sizeVal)) return false;
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.GPUEndTime > cmd.GPUStartTime) {
+                outGpuMs = (cmd.GPUEndTime - cmd.GPUStartTime) * 1000.0;
+            }
+        }
+        return true;
+    }
+
     int width() const { return w_; }
     int height() const { return h_; }
     bool visible() const { return visible_; }
     NSPanel* panel() const { return panel_; }
+    id<MTLDevice> device() const { return device_; }
+    id<MTLCommandQueue> commandQueue() const { return cmdQueue_; }
+    id<MTLLibrary> library() const { return library_; }
     bool ready() const { return device_ != nil && cmdQueue_ != nil && library_ != nil && vsFunc_ != nil && rpd_ != nil; }
     bool loadedFromPrecompiledMetallib() const { return loadedMetallib_; }
     std::string deviceName() const {

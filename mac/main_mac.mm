@@ -16,6 +16,7 @@
 #include "mac_sprite.h"
 #include "mac_metal_sprite.h"
 #include "mac_sprite_pack.h"
+#include "mac_glb_engine.h"
 #include "mac_cursor.h"
 #include "mac_system.h"
 #include "mac_menu.h"
@@ -174,6 +175,9 @@ struct MacApp {
     std::vector<catmac::SkinMeta> availableSkins;
     std::string activeSkinId;
     catmac::MacSpritePack spritePack;
+    std::vector<catmac::GlbModelMeta> availableModels;
+    std::string activeModelId;
+    catmac::MacGlbEngine glbEngine;
 
     // Input plumbing
     MouseRing mouseRing;
@@ -482,12 +486,28 @@ struct MacApp {
         if (std::getline(f, skLine)) {
             while (!skLine.empty() && (skLine.back() == '\r' || skLine.back() == ' ' || skLine.back() == '\t')) skLine.pop_back();
             while (!skLine.empty() && (skLine.front() == ' ' || skLine.front() == '\t')) skLine.erase(skLine.begin());
-            activeSkinId = (skLine == "-" ? std::string() : skLine);
+            if (skLine == "-" || skLine.empty()) {
+                activeSkinId.clear();
+                activeModelId.clear();
+            } else if (skLine.rfind("glb:", 0) == 0 && skLine.size() > 4) {
+                activeModelId = skLine.substr(4);
+                activeSkinId.clear();
+            } else {
+                activeSkinId = skLine;
+                activeModelId.clear();
+            }
         } else {
             activeSkinId.clear();
+            activeModelId.clear();
         }
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
+    }
+
+    std::string serializedCharacterId() const {
+        if (!activeModelId.empty()) return "glb:" + activeModelId;
+        if (!activeSkinId.empty()) return activeSkinId;
+        return "-";
     }
 
     bool savePrefsToFile(const std::string& path) const {
@@ -506,7 +526,7 @@ struct MacApp {
           << (showPawprints ? 1 : 0) << "\n"
           << (showPawPads ? 1 : 0) << "\n"
           << (preferMetal ? 1 : 0) << "\n"
-          << (activeSkinId.empty() ? "-" : activeSkinId) << "\n";
+          << serializedCharacterId() << "\n";
         f.flush();
         return f.good();
     }
@@ -557,8 +577,19 @@ struct MacApp {
             if ([ud objectForKey:@"CatCursor.RenderMode"])
                 preferMetal = ([ud integerForKey:@"CatCursor.RenderMode"] != 0);
             NSString* sk = [ud stringForKey:@"CatCursor.SkinId"];
-            if (sk && sk.length > 0 && ![sk isEqualToString:@"-"]) activeSkinId = sk.UTF8String;
-            else activeSkinId.clear();
+            if (sk && sk.length > 0 && ![sk isEqualToString:@"-"]) {
+                std::string sVal = sk.UTF8String;
+                if (sVal.rfind("glb:", 0) == 0 && sVal.size() > 4) {
+                    activeModelId = sVal.substr(4);
+                    activeSkinId.clear();
+                } else {
+                    activeSkinId = sVal;
+                    activeModelId.clear();
+                }
+            } else {
+                activeSkinId.clear();
+                activeModelId.clear();
+            }
             catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
             return true;
         }
@@ -583,7 +614,8 @@ struct MacApp {
             [ud setBool:showPawprints forKey:@"CatCursor.ShowPawprints"];
             [ud setBool:showPawPads forKey:@"CatCursor.ShowPawPads"];
             [ud setInteger:(preferMetal ? 1 : 0) forKey:@"CatCursor.RenderMode"];
-            [ud setObject:[NSString stringWithUTF8String:(activeSkinId.empty() ? "-" : activeSkinId.c_str())]
+            std::string serChar = serializedCharacterId();
+            [ud setObject:[NSString stringWithUTF8String:serChar.c_str()]
                    forKey:@"CatCursor.SkinId"];
         }
     }
@@ -626,9 +658,14 @@ struct MacApp {
     }
 
     bool usingSkin() const { return !activeSkinId.empty() && spritePack.isLoaded(); }
+    bool usingModel() const { return !activeModelId.empty() && metalActive && glbEngine.isLoaded(); }
 
     void refreshAvailableSkins() {
         availableSkins = catmac::MacSpritePack::discoverSkins();
+    }
+
+    void refreshAvailableModels() {
+        availableModels = catmac::MacGlbEngine::discoverModels();
     }
 
     const catmac::SkinMeta* findSkinMeta(const std::string& id) const {
@@ -636,6 +673,41 @@ struct MacApp {
             if (m.id == id) return &m;
         }
         return nullptr;
+    }
+
+    const catmac::GlbModelMeta* findModelMeta(const std::string& id) const {
+        for (const auto& m : availableModels) {
+            if (m.id == id) return &m;
+        }
+        return nullptr;
+    }
+
+    bool ensureActiveModelLoaded() {
+        if (activeModelId.empty() || !metalActive) {
+            glbEngine.unloadModel();
+            return false;
+        }
+        const catmac::GlbModelMeta* meta = findModelMeta(activeModelId);
+        if (!meta) {
+            refreshAvailableModels();
+            meta = findModelMeta(activeModelId);
+        }
+        if (!meta) {
+            activeModelId.clear();
+            glbEngine.unloadModel();
+            return false;
+        }
+        if (!glbEngine.initGpu(metalCatWin.device(), metalCatWin.library())) {
+            activeModelId.clear();
+            glbEngine.unloadModel();
+            return false;
+        }
+        if (!glbEngine.loadModel(*meta, metalCatWin.commandQueue())) {
+            activeModelId.clear();
+            glbEngine.unloadModel();
+            return false;
+        }
+        return true;
     }
 
     bool ensureActiveSkinLoaded() {
@@ -669,11 +741,13 @@ struct MacApp {
     }
 
     bool initActiveCatWindow(NSInteger spriteLevel) {
-        bool wantMetal = activeSkinId.empty() && preferMetal && metalAvailable;
+        bool wantMetal = (!activeModelId.empty() || (activeSkinId.empty() && preferMetal)) && metalAvailable;
         if (wantMetal) {
             if (metalCatWin.create(spriteLevel)) {
                 metalActive = true;
-                metalCatWin.prewarmCoat(static_cast<uint32_t>(coat));
+                if (activeModelId.empty()) {
+                    metalCatWin.prewarmCoat(static_cast<uint32_t>(coat));
+                }
                 metalCatWin.setExcludeFromCapture(hideFromCapture);
                 if (curDisplayId != kCGNullDirectDisplay) metalCatWin.syncDisplayColorSpace(curDisplayId);
                 return true;
@@ -681,6 +755,7 @@ struct MacApp {
             // No MTLDevice or shader unavailable -> transparent fallback to CPU software backend
             metalAvailable = false;
             metalActive = false;
+            activeModelId.clear();
         }
         metalActive = false;
         if (!catWin.create(spriteLevel)) return false;
@@ -708,8 +783,12 @@ struct MacApp {
     void swapActiveCatWindow(bool wantMetal) {
         if (wantMetal == metalActive) return;
         NSInteger curLvl = activeCatLevel();
-        if (metalActive) metalCatWin.destroy();
-        else catWin.destroy();
+        if (metalActive) {
+            glbEngine.destroy();
+            metalCatWin.destroy();
+        } else {
+            catWin.destroy();
+        }
 
         if (!initActiveCatWindow(curLvl)) return;
         yarnZState = 0;
@@ -722,7 +801,7 @@ struct MacApp {
         if (wantMetal && !metalAvailable) return;
         preferMetal = wantMetal;
         savePrefs();
-        if (!activeSkinId.empty()) return; // takes effect when switching back to a built-in 3D cat
+        if (!activeSkinId.empty() || !activeModelId.empty()) return; // takes effect on built-in 3D cats
         if (wantMetal == metalActive) return;
 
         swapActiveCatWindow(wantMetal);
@@ -735,11 +814,40 @@ struct MacApp {
         }
     }
 
+    void selectGlbModel(const std::string& modelId) {
+        if (modelId.empty() || !metalAvailable) return;
+        if (!findModelMeta(modelId)) refreshAvailableModels();
+        if (!findModelMeta(modelId)) return;
+
+        activeSkinId.clear();
+        spritePack.unload();
+        catWin.clearPresentedCache();
+        activeModelId = modelId;
+
+        if (!metalActive) {
+            swapActiveCatWindow(true);
+        }
+        if (!ensureActiveModelLoaded()) {
+            selectBuiltInCoat(coat);
+            return;
+        }
+        updateSpriteSizes();
+        clearPawprints(true);
+        savePrefs();
+        if (!suspended && !closing) {
+            double now = catmac::nowMs();
+            renderFrame(now);
+            armNextTimer(now);
+        }
+    }
+
     void selectCustomSkin(const std::string& skinId) {
         if (skinId.empty()) return;
         if (!findSkinMeta(skinId)) refreshAvailableSkins();
         if (!findSkinMeta(skinId)) return;
 
+        activeModelId.clear();
+        glbEngine.unloadModel();
         activeSkinId = skinId;
         if (metalActive) {
             swapActiveCatWindow(false);
@@ -761,14 +869,18 @@ struct MacApp {
     void selectBuiltInCoat(cat::CatCoat c) {
         coat = c;
         bool wasSkin = !activeSkinId.empty() || spritePack.isLoaded();
+        bool wasModel = !activeModelId.empty() || glbEngine.isLoaded();
         activeSkinId.clear();
+        activeModelId.clear();
         spritePack.unload();
+        glbEngine.unloadModel();
         catWin.clearPresentedCache();
-        if (wasSkin) {
+        if (wasSkin || wasModel) {
             bool wantMetal = preferMetal && metalAvailable;
             if (wantMetal != metalActive) {
                 swapActiveCatWindow(wantMetal);
             }
+            if (metalActive) metalCatWin.prewarmCoat(static_cast<uint32_t>(coat));
             updateSpriteSizes();
             if (showPawprints) prewarmPawprints();
         }
@@ -783,6 +895,19 @@ struct MacApp {
     void openSkinsFolder() {
         @autoreleasepool {
             std::string dir = catmac::MacSpritePack::userSkinsDir();
+            NSString* nsDir = [NSString stringWithUTF8String:dir.c_str()];
+            if (!nsDir) return;
+            [[NSFileManager defaultManager] createDirectoryAtPath:nsDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:nsDir]];
+        }
+    }
+
+    void openModelsFolder() {
+        @autoreleasepool {
+            std::string dir = catmac::MacGlbEngine::userModelsDir();
             NSString* nsDir = [NSString stringWithUTF8String:dir.c_str()];
             if (!nsDir) return;
             [[NSFileManager defaultManager] createDirectoryAtPath:nsDir
@@ -874,7 +999,7 @@ struct MacApp {
     }
 
     void prewarmPawprints() {
-        if (!showPawprints || usingSkin() || selfTest) return;
+        if (!showPawprints || usingSkin() || usingModel() || selfTest) return;
         NSInteger pawLevel = std::max<NSInteger>(1, activeCatLevel() - 1);
         for (auto& slot : pawPool) {
             if (!slot.win.panel()) {
@@ -1048,7 +1173,17 @@ struct MacApp {
         SpriteBox box = spriteBoxForSize(sizeVal);
         int physCat = std::max(64, static_cast<int>(std::lround(box.dipSize * backingScale)));
         yarnWin.canvas().setScratch(&sharedScratch);
-        if (!activeSkinId.empty()) {
+        if (!activeModelId.empty()) {
+            if (!ensureActiveModelLoaded()) {
+                bool wantMetal = preferMetal && metalAvailable;
+                if (wantMetal != metalActive) swapActiveCatWindow(wantMetal);
+            }
+            if (metalActive) metalCatWin.ensureSize(physCat, physCat);
+            else {
+                catWin.canvas().setScratch(&sharedScratch);
+                catWin.ensureSize(physCat, physCat);
+            }
+        } else if (!activeSkinId.empty()) {
             if (ensureActiveSkinLoaded()) {
                 catWin.releaseSurface();
             } else {
@@ -1312,6 +1447,7 @@ struct MacApp {
         suppressYarnThisDrag = false;
         ctrl->press(cat::PawSide::Left, dipX, dipY, now);
         if (usingSkin()) spritePack.onPointerClick(now);
+        if (usingModel()) glbEngine.onPointerClick(now);
     }
 
     void handleMouseEvents(double now) {
@@ -1349,6 +1485,7 @@ struct MacApp {
                     cursorMgr.onMouseClick(now);
                     ctrl->press(cat::PawSide::Right, dipX, dipY, now);
                     if (usingSkin()) spritePack.onPointerClick(now);
+                    if (usingModel()) glbEngine.onPointerClick(now);
                     break;
                 case MouseEvKind::MiddleDown:
                     lastHookClickMs = now;
@@ -1356,6 +1493,7 @@ struct MacApp {
                     cursorMgr.onMouseClick(now);
                     ctrl->press(cat::PawSide::Both, dipX, dipY, now);
                     if (usingSkin()) spritePack.onPointerClick(now);
+                    if (usingModel()) glbEngine.onPointerClick(now);
                     break;
                 case MouseEvKind::Scroll:
                     ctrl->scroll(ev.dx, ev.dy, now);
@@ -1397,6 +1535,7 @@ struct MacApp {
                     cursorMgr.onMouseClick(now);
                     ctrl->press(cat::PawSide::Right, dipX, dipY, now);
                     if (usingSkin()) spritePack.onPointerClick(now);
+                    if (usingModel()) glbEngine.onPointerClick(now);
                 }
                 prevRightBtnDown = rightDown;
 
@@ -1408,6 +1547,7 @@ struct MacApp {
                     cursorMgr.onMouseClick(now);
                     ctrl->press(cat::PawSide::Both, dipX, dipY, now);
                     if (usingSkin()) spritePack.onPointerClick(now);
+                    if (usingModel()) glbEngine.onPointerClick(now);
                 }
                 prevMiddleBtnDown = midDown;
             }
@@ -1730,7 +1870,15 @@ struct MacApp {
         if (std::fabs(catAlpha - catAlphaTarget) < 0.6) catAlpha = catAlphaTarget;
         uint8_t presentAlpha = static_cast<uint8_t>(std::lround(std::clamp(catAlpha, 24.0, 255.0)));
 
-        if (usingSkin()) {
+        if (usingModel()) {
+            bool isDragPose = dragging || fileDragging || resizeDragging;
+            glbEngine.stepAnimation(p, dt, now, isDragPose);
+            double glbIdealX = std::round(p.x) - box.dipSize * 0.5;
+            double glbIdealY = std::round(p.y) - box.dipSize * catmac::MacGlbEngine::kFootAnchorY;
+            metalCatWin.renderAndPresentGlb(glbEngine,
+                                            monRect.left + glbIdealX, monRect.top + glbIdealY,
+                                            box.dipSize, box.dipSize, backingScale, sizeVal, presentAlpha);
+        } else if (usingSkin()) {
             double hopOffY = 0.0;
             bool isDragPose = dragging || fileDragging || resizeDragging;
             CGImageRef skinImg = spritePack.stepAndGetFrame(p, dt, now, isDragPose, hopOffY);
@@ -1824,7 +1972,7 @@ struct MacApp {
         }
 
         // Scheme B real screen-anchored walking pawprints (spawn on exact touchdown, hardware-alpha fade)
-        if (showPawprints && !usingSkin() && p.footprintCount > 0 && !textSelecting && !typingActive && !imeOverlapCat) {
+        if (showPawprints && !usingSkin() && !usingModel() && p.footprintCount > 0 && !textSelecting && !typingActive && !imeOverlapCat) {
             for (int fi = 0; fi < p.footprintCount; ++fi) {
                 const auto& fp = p.footprints[fi];
                 spawnPawprint(fp.x, fp.y, fp.angle, fp.scale, now);
@@ -1948,6 +2096,15 @@ struct MacApp {
         catmac::TrayMenuState st;
         bool en = useEnglish();
         st.coat = static_cast<int>(coat);
+        st.activeModelId = activeModelId;
+        if (!activeModelId.empty()) {
+            const catmac::GlbModelMeta* mm = findModelMeta(activeModelId);
+            st.activeModelTitle = mm ? mm->displayName(en) : activeModelId;
+        }
+        st.models.reserve(availableModels.size());
+        for (const auto& mm : availableModels) {
+            st.models.push_back({mm.id, mm.displayName(en)});
+        }
         st.activeSkinId = activeSkinId;
         if (!activeSkinId.empty()) {
             const catmac::SkinMeta* m = findSkinMeta(activeSkinId);
@@ -1975,7 +2132,7 @@ struct MacApp {
         st.userPaused = userPaused;
         st.autoPaused = autoPaused;
         st.eventTapActive = eventTapRunning;
-        st.useMetal = activeSkinId.empty() ? metalActive : preferMetal;
+        st.useMetal = (activeSkinId.empty() && activeModelId.empty()) ? metalActive : preferMetal;
         st.metalAvailable = metalAvailable;
         st.liveFps = lastLiveFps;
         st.worstMs = lastLiveWorstMs;
@@ -1983,6 +2140,13 @@ struct MacApp {
     }
 
     void handleCommand(NSInteger cmdId) {
+        if (cmdId >= catmac::CMD_MODEL_BASE) {
+            size_t idx = static_cast<size_t>(cmdId - catmac::CMD_MODEL_BASE);
+            if (idx < availableModels.size()) {
+                selectGlbModel(availableModels[idx].id);
+            }
+            return;
+        }
         if (cmdId >= catmac::CMD_SKIN_BASE) {
             size_t idx = static_cast<size_t>(cmdId - catmac::CMD_SKIN_BASE);
             if (idx < availableSkins.size()) {
@@ -1999,6 +2163,7 @@ struct MacApp {
             case catmac::CMD_COAT_CALICO:   selectBuiltInCoat(cat::CatCoat::Calico);   return;
             case catmac::CMD_COAT_JIANZHOU: selectBuiltInCoat(cat::CatCoat::Jianzhou); return;
             case catmac::CMD_OPEN_SKINS_DIR: openSkinsFolder(); return;
+            case catmac::CMD_OPEN_MODELS_DIR: openModelsFolder(); return;
             case catmac::CMD_SIZE_SMALL:    sizeVal = 55;  updateSpriteSizes(); savePrefs(); redrawNow = true; break;
             case catmac::CMD_SIZE_MEDIUM:   sizeVal = 78;  updateSpriteSizes(); savePrefs(); redrawNow = true; break;
             case catmac::CMD_SIZE_LARGE:    sizeVal = 116; updateSpriteSizes(); savePrefs(); redrawNow = true; break;
@@ -2314,6 +2479,7 @@ struct MacApp {
         trayMenu.destroy();
         clearPawprints(true);
         spritePack.unload();
+        glbEngine.destroy();
         yarnWin.destroy();
         metalCatWin.destroy();
         catWin.destroy();
@@ -2736,6 +2902,139 @@ int runRenderSamplesMetal(const std::string& outDir) {
     return 0;
 }
 
+int runRenderSamplesGlb(const std::string& modelId, const std::string& outDir) {
+    mkdir(outDir.c_str(), 0755);
+    @autoreleasepool {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
+
+        auto models = catmac::MacGlbEngine::discoverModels();
+        const catmac::GlbModelMeta* target = nullptr;
+        for (const auto& m : models) {
+            if (m.id == modelId) { target = &m; break; }
+        }
+        if (!target) {
+            std::fprintf(stderr, "3D model '%s' not found (discovered %zu models)\n", modelId.c_str(), models.size());
+            return 1;
+        }
+        catmac::MacMetalSprite metalSprite;
+        if (!metalSprite.initOffscreenOnly()) {
+            std::fprintf(stderr, "Metal init failed\n");
+            return 1;
+        }
+        catmac::MacGlbEngine glb;
+        if (!glb.initGpu(metalSprite.device(), metalSprite.library()) ||
+            !glb.loadModel(*target, metalSprite.commandQueue())) {
+            std::fprintf(stderr, "Failed to load 3D model '%s'\n", modelId.c_str());
+            return 1;
+        }
+
+        struct PoseShot {
+            const char* name;
+            const char* slot;
+            float frac;
+            double yawDeg;
+        };
+        const std::vector<PoseShot> shots = {
+            {"01_idle_front.png", "idle",  0.20f, -25.0},
+            {"02_idle_side.png",  "idle",  0.40f,  55.0},
+            {"03_walk.png",       "walk",  0.30f,  70.0},
+            {"04_run.png",        "run",   0.35f, -65.0},
+            {"05_click.png",      "click", 0.40f, -20.0},
+            {"06_sleep.png",      "sleep", 0.65f, -35.0},
+        };
+
+        constexpr int W = 480, H = 480;
+        constexpr double DPI = 2.0, BOX = 240.0;
+        int cols = 3, rows = 2;
+        std::vector<uint32_t> sheet(static_cast<size_t>(cols * W) * static_cast<size_t>(rows * H), 0);
+        std::vector<uint32_t> bgra;
+
+        for (size_t i = 0; i < shots.size(); ++i) {
+            glb.setSamplePose(shots[i].slot, shots[i].frac, shots[i].yawDeg * cat::DEG);
+            if (!metalSprite.renderOffscreenGlb(glb, W, H, DPI, BOX, 78, bgra)) {
+                std::fprintf(stderr, "renderOffscreenGlb failed on %s\n", shots[i].name);
+                return 1;
+            }
+            catmac::savePremulBgraAsPng(outDir + "/" + shots[i].name, bgra.data(), W, H, true);
+
+            int col = static_cast<int>(i) % cols;
+            int row = static_cast<int>(i) / cols;
+            for (int y = 0; y < H; ++y) {
+                uint32_t* dstRow = &sheet[static_cast<size_t>(row * H + y) * static_cast<size_t>(cols * W) + static_cast<size_t>(col * W)];
+                std::memcpy(dstRow, &bgra[static_cast<size_t>(y) * W], static_cast<size_t>(W) * sizeof(uint32_t));
+            }
+        }
+        catmac::savePremulBgraAsPng(outDir + "/_sheet.png", sheet.data(), cols * W, rows * H, true);
+        std::printf("Rendered %zu 3D GLB poses + contact sheet for '%s' (%s, %zu tris, %zu anims) to %s\n",
+                    shots.size(), modelId.c_str(), target->nameZh.c_str(), glb.triangleCount(),
+                    glb.animationCount(), outDir.c_str());
+        glb.destroy();
+        metalSprite.destroy();
+    }
+    return 0;
+}
+
+int runBenchGlb(const std::string& modelId, int seconds) {
+    @autoreleasepool {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
+
+        auto models = catmac::MacGlbEngine::discoverModels();
+        const catmac::GlbModelMeta* target = nullptr;
+        for (const auto& m : models) {
+            if (m.id == modelId) { target = &m; break; }
+        }
+        if (!target) {
+            std::fprintf(stderr, "3D model '%s' not found\n", modelId.c_str());
+            return 1;
+        }
+        catmac::MacMetalSprite metalWin;
+        if (!metalWin.initOffscreenOnly()) return 1;
+        catmac::MacGlbEngine glb;
+        if (!glb.initGpu(metalWin.device(), metalWin.library()) ||
+            !glb.loadModel(*target, metalWin.commandQueue())) return 1;
+
+        cat::CatController::FrameOut f{};
+        f.state = "run";
+        f.scale = 0.78;
+        std::vector<double> times, gpus;
+        double t0 = catmac::nowMs(), tEnd = t0 + seconds * 1000.0;
+        double sim = t0;
+        while (catmac::nowMs() < tEnd) {
+            @autoreleasepool {
+                double f0 = catmac::nowMs();
+                sim += 8.33;
+                f.pose.root.yaw += 0.05;
+                glb.stepAnimation(f, 0.00833, sim, false);
+                double gms = 0.0;
+                metalWin.renderBenchGlb(glb, 480, 480, 2.0, 240.0, 78, gms);
+                times.push_back(catmac::nowMs() - f0);
+                if (gms > 0.0) gpus.push_back(gms);
+            }
+        }
+        auto mem = catmac::queryProcessMemory();
+        std::sort(times.begin(), times.end());
+        double sum = 0.0, gsum = 0.0;
+        for (double v : times) sum += v;
+        for (double v : gpus) gsum += v;
+        double avg = times.empty() ? 0.0 : sum / times.size();
+        double gavg = gpus.empty() ? 0.0 : gsum / gpus.size();
+        std::printf("[GLB %s] Bench %ds @ 2.0x (480x480, %zu tris, %zu anims): frames=%zu avg=%.2fms (gpu=%.2fms, %.0f FPS max) p50=%.2fms p95=%.2fms p99=%.2fms | physFootprint=%.2f MB\n",
+                    modelId.c_str(), seconds, glb.triangleCount(), glb.animationCount(),
+                    times.size(), avg, gavg, avg > 0.0 ? 1000.0 / avg : 0.0,
+                    times[times.size() / 2], times[static_cast<size_t>(times.size() * 0.95)],
+                    times[static_cast<size_t>(times.size() * 0.99)], mem.physFootprintMB);
+        glb.destroy();
+        metalWin.destroy();
+    }
+    return 0;
+}
+
 int runRenderSamplesSkin(const std::string& skinId, const std::string& outDir) {
     mkdir(outDir.c_str(), 0755);
     @autoreleasepool {
@@ -3084,6 +3383,55 @@ int runSelfTest() {
                     sp.unload();
                 }
                 CGColorSpaceRelease(scs);
+            }
+        }
+
+        // 7a-2) 3D GLB/VRM Model Engine discovery, GPU skinning & offscreen alpha verification
+        {
+            MacApp mPref;
+            mPref.selfTest = true;
+            mPref.activeModelId = "shiba";
+            std::string mTmp = "/tmp/catcursor_mac_selftest_glb_prefs.txt";
+            MacApp mLoaded;
+            bool mPrefOk = mPref.savePrefsToFile(mTmp) && mLoaded.loadPrefsFromFile(mTmp) &&
+                           mLoaded.activeModelId == "shiba" && mLoaded.activeSkinId.empty();
+            std::remove(mTmp.c_str());
+            check(mPrefOk, "3D GLB model preferences round-trip (glb:<id>)");
+
+            auto models = catmac::MacGlbEngine::discoverModels();
+            if (!models.empty()) {
+                catmac::MacMetalSprite mSp;
+                if (mSp.initOffscreenOnly()) {
+                    catmac::MacGlbEngine glb;
+                    bool gpuOk = glb.initGpu(mSp.device(), mSp.library());
+                    check(gpuOk, "MacGlbEngine Metal 3.2 GPU skinning + sticker pipeline init");
+                    if (gpuOk) {
+                        std::vector<uint32_t> gPx;
+                        for (const auto& mm : models) {
+                            bool loadedOk = glb.loadModel(mm, mSp.commandQueue());
+                            cat::CatController::FrameOut df{};
+                            df.state = "run";
+                            df.scale = 0.78;
+                            df.pose.root.yaw = -0.5;
+                            if (loadedOk) glb.stepAnimation(df, 0.016, 100.0, false);
+                            bool renOk = loadedOk && mSp.renderOffscreenGlb(glb, 480, 480, 2.0, 240.0, 78, gPx);
+                            int opaque = 0, semi = 0, empty = 0;
+                            for (uint32_t pxv : gPx) {
+                                uint32_t a = (pxv >> 24) & 0xFFu;
+                                if (a == 0) ++empty;
+                                else if (a == 255) ++opaque;
+                                else ++semi;
+                            }
+                            char gbuf[160];
+                            std::snprintf(gbuf, sizeof(gbuf),
+                                          "3D GLB '%s' load & render (%zu tris, %zu anims, opaque=%d semi=%d)",
+                                          mm.id.c_str(), glb.triangleCount(), glb.animationCount(), opaque, semi);
+                            check(renOk && opaque > 1500 && semi > 150 && empty > 100000, gbuf);
+                        }
+                    }
+                    glb.destroy();
+                    mSp.destroy();
+                }
             }
         }
 
@@ -3621,11 +3969,19 @@ int main(int argc, const char* argv[]) {
             int sec = (i + 1 < argc) ? std::max(1, std::atoi(argv[i + 1])) : 4;
             return runBench(sec, 2);
         }
+        if (std::strcmp(argv[i], "--bench-glb") == 0 && i + 1 < argc) {
+            std::string mid = argv[i + 1];
+            int sec = (i + 2 < argc) ? std::max(1, std::atoi(argv[i + 2])) : 3;
+            return runBenchGlb(mid, sec);
+        }
         if (std::strcmp(argv[i], "--render-samples") == 0 && i + 1 < argc) {
             return runRenderSamples(argv[i + 1]);
         }
         if (std::strcmp(argv[i], "--render-samples-metal") == 0 && i + 1 < argc) {
             return runRenderSamplesMetal(argv[i + 1]);
+        }
+        if (std::strcmp(argv[i], "--render-samples-glb") == 0 && i + 2 < argc) {
+            return runRenderSamplesGlb(argv[i + 1], argv[i + 2]);
         }
         if (std::strcmp(argv[i], "--render-samples-skin") == 0 && i + 2 < argc) {
             return runRenderSamplesSkin(argv[i + 1], argv[i + 2]);
@@ -3654,7 +4010,11 @@ int main(int argc, const char* argv[]) {
         app.bgPollQueue = dispatch_queue_create("com.catcursor.bgpoll",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
         app.loadPrefs();
+        app.refreshAvailableModels();
         app.refreshAvailableSkins();
+        if (!app.activeModelId.empty() && !app.findModelMeta(app.activeModelId)) {
+            app.activeModelId.clear();
+        }
         if (!app.activeSkinId.empty() && !app.findSkinMeta(app.activeSkinId)) {
             app.activeSkinId.clear();
         }
@@ -3720,6 +4080,7 @@ int main(int argc, const char* argv[]) {
                 app.menuOpen = open;
                 app.cursorMgr.setMenuSuspended(open);
                 if (open) {
+                    app.refreshAvailableModels();
                     app.refreshAvailableSkins();
                 }
                 if (open && (app.hasOrigin || app.dragging || app.yarnActive)) {
