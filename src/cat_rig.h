@@ -20,15 +20,15 @@ enum class CatCoat {
 // Compact 16-byte-aligned GPU scene structures shared bit-for-bit with mac/cat_shader.metal.
 // Pure C++20 POD (zero Apple/Metal headers) so Windows builds stay untouched.
 struct alignas(16) MetalCapsule {
-    float a[4]; // xyz = world start, w = r1
-    float b[4]; // xyz = world end,   w = r2
+    float a[4];  // xyz = world start,   w = r1
+    float ba[4]; // xyz = world (b - a), w = (r2 - r1)
 };
 
 struct alignas(16) MetalFoot {
     float center[4]; // xyz = foot ellipsoid center, w = padTilt (>=0 enabled, <0 hidden/tucked)
-    float side[4];   // xyz = unit sideW axis,  w = rx
-    float sole[4];   // xyz = unit soleW axis,  w = ry
-    float fwd[4];    // xyz = unit fwdW axis,   w = rz
+    float side[4];   // xyz = unit sideW axis,  w = 1.0f / rx
+    float sole[4];   // xyz = unit soleW axis,  w = 1.0f / ry
+    float fwd[4];    // xyz = unit fwdW axis,   w = 1.0f / rz
 };
 
 struct alignas(16) CatMetalScene {
@@ -44,6 +44,11 @@ struct alignas(16) CatMetalScene {
     float headBound[4];      // (cx, cy, cz, r)
     float tailBound[4];      // (cx, cy, cz, r)
     float bodyBound[4];      // (cx, cy, cz, r)
+    float earLBound[4];      // (cx, cy, cz, r) precomputed left ear sphere
+    float earRBound[4];      // (cx, cy, cz, r) precomputed right ear sphere
+    float legBounds[4][4];   // (cx, cy, cz, r) precomputed per-leg+foot spheres
+    float tailBaseBound[4];  // (cx, cy, cz, r) precomputed tail[20..25] sphere
+    float tailTipBound[4];   // (cx, cy, cz, r) precomputed tail[26..31] sphere
 
     // 3) Skull ellipsoid + exact inverse 3x3 transform (world -> unit skull sphere)
     float headCenter[4];     // (head.x, head.y, head.z, HEAD_SCALE)
@@ -73,7 +78,7 @@ struct alignas(16) CatMetalScene {
     float eyeParams1[4];     // (dizzy, eyesPhase, mouthOpen, spinnerAlpha)
     float spinnerParams[4];  // (spinnerPhase, headFacingZ, eyeMinW, 0)
 
-    // 7) Coat palette (sRGB 0..1)
+    // 7) Coat palette (PRE-LINEARIZED linear RGB 0..1 on CPU -> zero per-pixel pow(2.2) on GPU!)
     float colFur[4];         // primary fur color
     float colSecondary[4];   // orange stripe / calico orange / jianzhou tabby base
     float colTertiary[4];    // calico charcoal / jianzhou dark stripe
@@ -87,18 +92,19 @@ struct alignas(16) CatMetalScene {
     float colSpin0[4];       // spinner head color
     float colSpin1[4];       // spinner tail color
 
-    // 8) 4 feet ellipsoids + 40 tapered capsules
+    // 8) 4 feet ellipsoids + 40 tapered capsules + precomputed 1/dot(ba,ba) (zero FP32 div in SDF!)
     //    capsules[ 0.. 7]: torso (4) + neck (2) + optional loaf belly (2)
     //    capsules[ 8..19]: 4 legs x 3 segments
     //    capsules[20..31]: 12 tail segments
     //    capsules[32..39]: left ear (4) + right ear (4)
     MetalFoot feet[4];
     MetalCapsule capsules[40];
+    float capInvLenSq[40];
 };
 
 static_assert(sizeof(MetalCapsule) == 32, "MetalCapsule layout mismatch");
 static_assert(sizeof(MetalFoot) == 64, "MetalFoot layout mismatch");
-static_assert(sizeof(CatMetalScene) == 2192, "CatMetalScene layout mismatch");
+static_assert(sizeof(CatMetalScene) == 2480, "CatMetalScene layout mismatch");
 static_assert(sizeof(CatMetalScene) <= 4096, "CatMetalScene must fit within Metal setFragmentBytes 4KB limit");
 
 // Exact port of CatRig from Resources/cat.js (3D IK + metaball SDF + marching squares
@@ -693,10 +699,18 @@ public:
             dst[2] = static_cast<float>(z);
             dst[3] = static_cast<float>(w);
         };
-        auto setRgba = [](float dst[4], RGBA c, double w = 1.0) {
-            dst[0] = static_cast<float>(c.r) / 255.0f;
-            dst[1] = static_cast<float>(c.g) / 255.0f;
-            dst[2] = static_cast<float>(c.b) / 255.0f;
+        static const std::array<float, 256> kSrgbToLinLut = []() {
+            std::array<float, 256> lut{};
+            for (int i = 0; i < 256; ++i) {
+                lut[static_cast<size_t>(i)] = static_cast<float>(std::pow(static_cast<double>(i) / 255.0, 2.2));
+            }
+            return lut;
+        }();
+        auto toLinU8 = [&](uint8_t v) -> float { return kSrgbToLinLut[v]; };
+        auto setRgbaLin = [&](float dst[4], RGBA c, double w = 1.0) {
+            dst[0] = toLinU8(c.r);
+            dst[1] = toLinU8(c.g);
+            dst[2] = toLinU8(c.b);
             dst[3] = static_cast<float>(w);
         };
         auto invert3x3 = [](Vec3 a0, Vec3 a1, Vec3 a2, Vec3& r0, Vec3& r1, Vec3& r2) {
@@ -729,8 +743,11 @@ public:
         double rNck = mix(10.6, 12.6, gUp) * rSqScale;
 
         auto setCap = [&](int idx, Vec3 p0, double r0, Vec3 p1, double r1) {
-            setF4(sc.capsules[idx].a, p0.x, p0.y, p0.z, r0);
-            setF4(sc.capsules[idx].b, p1.x, p1.y, p1.z, r1);
+            double dx = p1.x - p0.x, dy = p1.y - p0.y, dz = p1.z - p0.z;
+            double lenSq = dx * dx + dy * dy + dz * dz;
+            setF4(sc.capsules[idx].a,  p0.x, p0.y, p0.z, r0);
+            setF4(sc.capsules[idx].ba, dx,   dy,   dz,   r1 - r0);
+            sc.capInvLenSq[idx] = static_cast<float>(1.0 / std::max(lenSq, 1e-6));
         };
 
         for (int s = 0; s < 4; ++s) {
@@ -813,10 +830,13 @@ public:
                 double highLift = lg.front ? smooth(lg.foot.y - floorY, 11.0, 26.0) : 0.0;
                 padTilt = (highLift > 0.01 && dot(soleW, viewDir) < 0.45) ? (0.56 * highLift) : 0.0;
             }
+            double footRx = 5.2 * sideLen;
+            double footRy = 4.5 * soleLen;
+            double footRz = 7.0 * fwdLen;
             setF4(sc.feet[idx].center, lg.foot.x, lg.foot.y, lg.foot.z, padTilt);
-            setF4(sc.feet[idx].side,   sideW.x, sideW.y, sideW.z, 5.2 * sideLen);
-            setF4(sc.feet[idx].sole,   soleW.x, soleW.y, soleW.z, 4.5 * soleLen);
-            setF4(sc.feet[idx].fwd,    fwdW.x,  fwdW.y,  fwdW.z,  7.0 * fwdLen);
+            setF4(sc.feet[idx].side,   sideW.x, sideW.y, sideW.z, 1.0 / std::max(footRx, 1e-4));
+            setF4(sc.feet[idx].sole,   soleW.x, soleW.y, soleW.z, 1.0 / std::max(footRy, 1e-4));
+            setF4(sc.feet[idx].fwd,    fwdW.x,  fwdW.y,  fwdW.z,  1.0 / std::max(footRz, 1e-4));
         }
 
         // 4) Tail 12 segments [20..31]
@@ -927,20 +947,24 @@ public:
         RGBA tertiaryCol  = (opts.coat == CatCoat::Calico)   ? RGBA::fromHex(0x231F1E)
                           : (opts.coat == CatCoat::Jianzhou) ? JIANZHOU_PAL.stripe
                                                              : pal.stripe;
-        setRgba(sc.colFur,       pal.fur);
-        setRgba(sc.colSecondary, secondaryCol);
-        setRgba(sc.colTertiary,  tertiaryCol);
-        setRgba(sc.colRim,       pal.rim);
-        setRgba(sc.colEye,       pal.eye, pal.hasPupil ? 1.0 : 0.0);
-        setRgba(sc.colLid,       pal.lid);
-        setRgba(sc.colPupil,     pal.pupil);
-        setRgba(sc.colMouth,     pal.mouth);
-        setRgba(sc.colPad,       pal.pad, pal.hasStripe ? 1.0 : 0.0);
-        setRgba(sc.colSticker,   COL_STICKER);
-        setF4(sc.colSpin0, pal.spin0[0] / 255.0, pal.spin0[1] / 255.0, pal.spin0[2] / 255.0, 1.0);
-        setF4(sc.colSpin1, pal.spin1[0] / 255.0, pal.spin1[1] / 255.0, pal.spin1[2] / 255.0, 1.0);
+        setRgbaLin(sc.colFur,       pal.fur);
+        setRgbaLin(sc.colSecondary, secondaryCol);
+        setRgbaLin(sc.colTertiary,  tertiaryCol);
+        setRgbaLin(sc.colRim,       pal.rim);
+        setRgbaLin(sc.colEye,       pal.eye, pal.hasPupil ? 1.0 : 0.0);
+        setRgbaLin(sc.colLid,       pal.lid);
+        setRgbaLin(sc.colPupil,     pal.pupil);
+        setRgbaLin(sc.colMouth,     pal.mouth);
+        setRgbaLin(sc.colPad,       pal.pad, pal.hasStripe ? 1.0 : 0.0);
+        setRgbaLin(sc.colSticker,   COL_STICKER);
+        setF4(sc.colSpin0, toLinU8(static_cast<uint8_t>(clamp(pal.spin0[0], 0, 255))),
+                           toLinU8(static_cast<uint8_t>(clamp(pal.spin0[1], 0, 255))),
+                           toLinU8(static_cast<uint8_t>(clamp(pal.spin0[2], 0, 255))), 1.0);
+        setF4(sc.colSpin1, toLinU8(static_cast<uint8_t>(clamp(pal.spin1[0], 0, 255))),
+                           toLinU8(static_cast<uint8_t>(clamp(pal.spin1[1], 0, 255))),
+                           toLinU8(static_cast<uint8_t>(clamp(pal.spin1[2], 0, 255))), 1.0);
 
-        // 10) Compute tight 3D AABB, 2D projected cat/shadow bounds & 3 hierarchical bounding spheres
+        // 10) Compute tight 3D AABB, 2D projected cat/shadow bounds & hierarchical bounding spheres
         double minX = 1e9, minY = 1e9, minZ = 1e9;
         double maxX = -1e9, maxY = -1e9, maxZ = -1e9;
         double minSx = 1e9, minSy = 1e9, maxSx = -1e9, maxSy = -1e9;
@@ -974,14 +998,20 @@ public:
         for (int i = 0; i < 40; ++i) {
             if (i >= bodyCapCount && i < 8) continue;
             Vec3 pa{sc.capsules[i].a[0], sc.capsules[i].a[1], sc.capsules[i].a[2]};
-            Vec3 pb{sc.capsules[i].b[0], sc.capsules[i].b[1], sc.capsules[i].b[2]};
-            expandSphere(pa, sc.capsules[i].a[3]);
-            expandSphere(pb, sc.capsules[i].b[3]);
+            Vec3 pb{pa.x + sc.capsules[i].ba[0], pa.y + sc.capsules[i].ba[1], pa.z + sc.capsules[i].ba[2]};
+            double r0 = sc.capsules[i].a[3];
+            double r1 = r0 + sc.capsules[i].ba[3];
+            expandSphere(pa, r0);
+            expandSphere(pb, r1);
         }
+        auto footMaxRadius = [&](int fi) -> double {
+            return std::max({1.0 / std::max<double>(sc.feet[fi].side[3], 1e-4),
+                             1.0 / std::max<double>(sc.feet[fi].sole[3], 1e-4),
+                             1.0 / std::max<double>(sc.feet[fi].fwd[3],  1e-4)});
+        };
         for (int i = 0; i < 4; ++i) {
             Vec3 fc{sc.feet[i].center[0], sc.feet[i].center[1], sc.feet[i].center[2]};
-            double fr = std::max({sc.feet[i].side[3], sc.feet[i].sole[3], sc.feet[i].fwd[3]});
-            expandSphere(fc, fr);
+            expandSphere(fc, footMaxRadius(i));
         }
 
         // Pad 3D AABB & 2D bounds generously for smin blending + outline + AA
@@ -1004,8 +1034,8 @@ public:
         setF4(sc.sceneAabbMin,   minX, minY, minZ, minRaySz - 4.0);
         setF4(sc.sceneAabbMax,   maxX, maxY, maxZ, maxRaySz + 4.0);
 
-        // Per-group bounding spheres (head+ears, tail, body+legs) for fast SDF early-skip
-        auto packGroupSphere = [&](int startCap, int endCap, bool includeSkull, bool includeFeet, float dst[4]) {
+        // Per-group & per-subpart bounding spheres for O(1) GPU SDF early-skip (zero runtime sqrt!)
+        auto packGroupSphere = [&](int startCap, int endCap, bool includeSkull, int footMask, float dst[4]) {
             double gx0 = 1e9, gy0 = 1e9, gz0 = 1e9, gx1 = -1e9, gy1 = -1e9, gz1 = -1e9;
             auto inc = [&](Vec3 p, double r) {
                 gx0 = std::min(gx0, p.x - r); gx1 = std::max(gx1, p.x + r);
@@ -1015,22 +1045,31 @@ public:
             if (includeSkull) inc(rig.head, skullMaxR);
             for (int i = startCap; i < endCap; ++i) {
                 if (i >= bodyCapCount && i < 8) continue;
-                inc({sc.capsules[i].a[0], sc.capsules[i].a[1], sc.capsules[i].a[2]}, sc.capsules[i].a[3]);
-                inc({sc.capsules[i].b[0], sc.capsules[i].b[1], sc.capsules[i].b[2]}, sc.capsules[i].b[3]);
+                Vec3 pa{sc.capsules[i].a[0], sc.capsules[i].a[1], sc.capsules[i].a[2]};
+                Vec3 pb{pa.x + sc.capsules[i].ba[0], pa.y + sc.capsules[i].ba[1], pa.z + sc.capsules[i].ba[2]};
+                double r0 = sc.capsules[i].a[3];
+                double r1 = r0 + sc.capsules[i].ba[3];
+                inc(pa, r0);
+                inc(pb, r1);
             }
-            if (includeFeet) {
-                for (int i = 0; i < 4; ++i) {
-                    double fr = std::max({sc.feet[i].side[3], sc.feet[i].sole[3], sc.feet[i].fwd[3]});
-                    inc({sc.feet[i].center[0], sc.feet[i].center[1], sc.feet[i].center[2]}, fr);
-                }
+            for (int i = 0; i < 4; ++i) {
+                if ((footMask & (1 << i)) == 0) continue;
+                inc({sc.feet[i].center[0], sc.feet[i].center[1], sc.feet[i].center[2]}, footMaxRadius(i));
             }
             Vec3 c{(gx0 + gx1) * 0.5, (gy0 + gy1) * 0.5, (gz0 + gz1) * 0.5};
             double rad = 0.5 * std::sqrt((gx1 - gx0) * (gx1 - gx0) + (gy1 - gy0) * (gy1 - gy0) + (gz1 - gz0) * (gz1 - gz0)) + 0.5;
             setF4(dst, c.x, c.y, c.z, rad);
         };
-        packGroupSphere(32, 40, true,  false, sc.headBound);
-        packGroupSphere(20, 32, false, false, sc.tailBound);
-        packGroupSphere(0,  20, false, true,  sc.bodyBound);
+        packGroupSphere(32, 40, true,  0,     sc.headBound);
+        packGroupSphere(20, 32, false, 0,     sc.tailBound);
+        packGroupSphere(0,  20, false, 0xF,   sc.bodyBound);
+        packGroupSphere(32, 36, false, 0,     sc.earLBound);
+        packGroupSphere(36, 40, false, 0,     sc.earRBound);
+        for (int l = 0; l < 4; ++l) {
+            packGroupSphere(8 + l * 3, 11 + l * 3, false, (1 << l), sc.legBounds[l]);
+        }
+        packGroupSphere(20, 26, false, 0,     sc.tailBaseBound);
+        packGroupSphere(26, 32, false, 0,     sc.tailTipBound);
 
         return sc;
     }

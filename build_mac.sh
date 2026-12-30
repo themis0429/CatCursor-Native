@@ -14,8 +14,11 @@ APP_BUILD="${APP_BUILD:-116}"
 COMMON_FLAGS=(
   -std=c++20
   -O3
-  -flto=thin
+  -flto=full
   -ffast-math
+  -fno-math-errno
+  -fno-trapping-math
+  -fomit-frame-pointer
   -arch "$HOST_ARCH"
   -mcpu=native
   -fobjc-arc
@@ -51,9 +54,9 @@ done
 sips -z 512 512 "$BASE_PNG" --out "$ICONSET/icon_512x512.png" >/dev/null
 iconutil -c icns "$ICONSET" -o "$BUILD_DIR/AppIcon.icns"
 
-echo "==> Compiling Metal SDF shader for host ($HOST_ARCH, macOS $MIN_MACOS)..."
+echo "==> Compiling Metal 3.2 SDF shader for host ($HOST_ARCH, macOS $MIN_MACOS, -O3 -ffast-math)..."
 rm -f "$BUILD_DIR/cat.air" "$BUILD_DIR/cat.metallib"
-if xcrun -sdk macosx metal -std=metal3.1 -O2 -Wall -Wextra \
+if xcrun -sdk macosx metal -std=metal3.2 -O3 -ffast-math -Wall -Wextra \
      -mmacosx-version-min="$MIN_MACOS" \
      -c "$PROJ_DIR/mac/cat_shader.metal" -o "$BUILD_DIR/cat.air" && \
    xcrun -sdk macosx metallib "$BUILD_DIR/cat.air" -o "$BUILD_DIR/cat.metallib"; then
@@ -129,8 +132,6 @@ cat > "$STAGED_APP/Contents/Info.plist" <<EOF
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
 </dict>
 </plist>

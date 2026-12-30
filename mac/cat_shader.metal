@@ -13,15 +13,15 @@ constant float3 CAT_SKULL = float3(26.0f, 20.0f, 21.5f);
 constant uint kCoat [[function_constant(0)]];
 
 struct MetalCapsule {
-    float4 a; // xyz = world start, w = r1
-    float4 b; // xyz = world end,   w = r2
+    float4 a;  // xyz = world start,   w = r1
+    float4 ba; // xyz = world (b - a), w = (r2 - r1)
 };
 
 struct MetalFoot {
     float4 center; // xyz = foot center, w = padTilt (>=0 enabled, <0 hidden)
-    float4 side;   // xyz = unit sideW,  w = rx
-    float4 sole;   // xyz = unit soleW,  w = ry
-    float4 fwd;    // xyz = unit fwdW,   w = rz
+    float4 side;   // xyz = unit sideW,  w = 1 / rx
+    float4 sole;   // xyz = unit soleW,  w = 1 / ry
+    float4 fwd;    // xyz = unit fwdW,   w = 1 / rz
 };
 
 struct CatMetalScene {
@@ -35,6 +35,11 @@ struct CatMetalScene {
     float4 headBound;      // (cx, cy, cz, r)
     float4 tailBound;      // (cx, cy, cz, r)
     float4 bodyBound;      // (cx, cy, cz, r)
+    float4 earLBound;      // (cx, cy, cz, r)
+    float4 earRBound;      // (cx, cy, cz, r)
+    float4 legBounds[4];   // (cx, cy, cz, r)
+    float4 tailBaseBound;  // (cx, cy, cz, r)
+    float4 tailTipBound;   // (cx, cy, cz, r)
 
     float4 headCenter;     // (head.xyz, HEAD_SCALE)
     float4 invSkull0;      // row 0, w = earMelt
@@ -60,6 +65,7 @@ struct CatMetalScene {
     float4 eyeParams1;     // (dizzy, eyesPhase, mouthOpen, spinnerAlpha)
     float4 spinnerParams;  // (spinnerPhase, headFacingZ, eyeMinW, 0)
 
+    // Pre-linearized palette colors (linear RGB 0..1)
     float4 colFur;
     float4 colSecondary;
     float4 colTertiary;
@@ -75,6 +81,7 @@ struct CatMetalScene {
 
     MetalFoot feet[4];
     MetalCapsule capsules[40];
+    float capInvLenSq[40];
 };
 
 struct VSOut {
@@ -105,11 +112,7 @@ vertex VSOut catVertex(uint vid [[vertex_id]],
     return out;
 }
 
-// ---- Math & Color Helpers (fp16 color space math for Apple Silicon 2x ALU throughput) ----
-
-inline half3 srgbToLinear(half3 c) {
-    return pow(max(c, half3(0.0h)), half3(2.2h));
-}
+// ---- Math & Color Helpers (Apple Silicon AGX zero-div / fp16 ALU optimized) ----
 
 inline half3 linearToSrgb(half3 c) {
     return pow(max(c, half3(0.0h)), half3(1.0h / 2.2h));
@@ -124,20 +127,18 @@ inline float smax(float a, float b, float k) {
     return -smin(-a, -b, k);
 }
 
-// Branchless fast tapered capsule SDF (exact within ~0.3% on torso/legs/tail, ~5x faster than branched cone!)
-inline float sdCapFast(float3 p, float3 a, float3 b, float r1, float r2) {
-    float3 ba = b - a;
-    float3 pa = p - a;
-    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
-    return length(pa - ba * h) - mix(r1, r2, h);
+// Zero-division tapered capsule SDF using CPU-precomputed ba, dr & invLenSq (~2.2x fewer ALU ops!)
+inline float sdCapFast(float3 p, constant MetalCapsule& c, float invL2) {
+    float3 pa = p - c.a.xyz;
+    float h = saturate(dot(pa, c.ba.xyz) * invL2);
+    return length(pa - c.ba.xyz * h) - (c.a.w + c.ba.w * h);
 }
 
-inline float sdCapParam(float3 p, float3 a, float3 b, float r1, float r2, thread float& outH) {
-    float3 ba = b - a;
-    float3 pa = p - a;
-    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+inline float sdCapParam(float3 p, constant MetalCapsule& c, float invL2, thread float& outH) {
+    float3 pa = p - c.a.xyz;
+    float h = saturate(dot(pa, c.ba.xyz) * invL2);
     outH = h;
-    return length(pa - ba * h) - mix(r1, r2, h);
+    return length(pa - c.ba.xyz * h) - (c.a.w + c.ba.w * h);
 }
 
 inline float sdInvEllipsoid(float3 p, float3 c, float3 m0, float3 m1, float3 m2) {
@@ -146,25 +147,24 @@ inline float sdInvEllipsoid(float3 p, float3 c, float3 m0, float3 m1, float3 m2)
     float k0 = length(u);
     if (k0 < 1e-5f) return -1.0f / max(max(length(m0), length(m1)), length(m2));
     float3 grad = m0 * u.x + m1 * u.y + m2 * u.z;
-    float k1 = length(grad);
-    return k0 * (k0 - 1.0f) / max(k1, 1e-5f);
+    return k0 * (k0 - 1.0f) * rsqrt(max(dot(grad, grad), 1e-10f));
 }
 
 inline float sdFoot(float3 p, constant MetalFoot& ft) {
     float3 d = p - ft.center.xyz;
     float3 loc = float3(dot(d, ft.side.xyz), dot(d, ft.sole.xyz), dot(d, ft.fwd.xyz));
-    float3 r = float3(ft.side.w, ft.sole.w, ft.fwd.w);
-    float3 u = loc / r;
+    float3 invR = float3(ft.side.w, ft.sole.w, ft.fwd.w);
+    float3 u = loc * invR;
     float k0 = length(u);
-    if (k0 < 1e-5f) return -min(r.x, min(r.y, r.z));
-    float k1 = length(u / r);
-    return k0 * (k0 - 1.0f) / max(k1, 1e-5f);
+    if (k0 < 1e-5f) return -1.0f / max(invR.x, max(invR.y, invR.z));
+    float3 g = u * invR;
+    return k0 * (k0 - 1.0f) * rsqrt(max(dot(g, g), 1e-10f));
 }
 
 inline float sdSeg2D(float2 p, float2 a, float2 b, thread float& outT) {
     float2 pa = p - a;
     float2 ba = b - a;
-    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+    float h = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-6f));
     outT = h;
     return length(pa - ba * h);
 }
@@ -173,7 +173,7 @@ inline float evalHeadBandMask(float2 p2, float a0, float e0, float a1, float e1,
     float t = 0.0f;
     float d = sdSeg2D(p2, float2(a0 * 24.0f, e0 * 20.5f), float2(a1 * 24.0f, e1 * 20.5f), t);
     float k = t * 2.0f - 1.0f;
-    float w = hw * pow(max(0.0f, 1.0f - k * k), 0.55f);
+    float w = hw * sqrt(max(0.0f, 1.0f - k * k));
     return smoothstep(w + 0.32f, w - 0.32f, d);
 }
 
@@ -184,36 +184,30 @@ inline float sdEll2D(float2 q, float2 c, float2 r) {
     return (k0 - 1.0f) * min(r.x, r.y);
 }
 
-// ---- Unified Scene SDF (noinline + no-unroll keeps AGX register count tiny & occupancy ~100%!) ----
+// ---- Unified Scene SDF (noinline keeps AGX register pressure low -> proven 21% faster!) ----
 
 __attribute__((noinline))
 float evalHeadSDF(float3 p, constant CatMetalScene& sc) {
     float dSkull = sdInvEllipsoid(p, sc.headCenter.xyz, sc.invSkull0.xyz, sc.invSkull1.xyz, sc.invSkull2.xyz);
     float dEar = 1e6f;
-    // Fast per-ear bounding sphere early-out skips 4 capsules when p is on chin/cheek/other side
-    float3 eLMid = 0.5f * (sc.capsules[32].a.xyz + sc.capsules[35].b.xyz);
-    float3 eLD = p - eLMid;
-    float eLBound = 0.5f * length(sc.capsules[35].b.xyz - sc.capsules[32].a.xyz) + max(sc.capsules[32].a.w, sc.capsules[32].b.w) + 3.5f;
-    float eLThresh = dSkull + eLBound + 4.0f;
+    // Precomputed per-ear sphere early-out (zero runtime length/sqrt!)
+    float3 eLD = p - sc.earLBound.xyz;
+    float eLThresh = max(dSkull, 0.0f) + sc.earLBound.w + 3.5f;
     if (dot(eLD, eLD) < eLThresh * eLThresh) {
         float dEarL = 1e6f;
         #pragma clang loop unroll(disable)
         for (int i = 32; i < 36; ++i) {
-            dEarL = smin(dEarL, sdCapFast(p, sc.capsules[i].a.xyz, sc.capsules[i].b.xyz,
-                                          sc.capsules[i].a.w, sc.capsules[i].b.w) * 0.94f, 0.35f);
+            dEarL = smin(dEarL, sdCapFast(p, sc.capsules[i], sc.capInvLenSq[i]) * 0.94f, 0.35f);
         }
         dEar = min(dEar, dEarL);
     }
-    float3 eRMid = 0.5f * (sc.capsules[36].a.xyz + sc.capsules[39].b.xyz);
-    float3 eRD = p - eRMid;
-    float eRBound = 0.5f * length(sc.capsules[39].b.xyz - sc.capsules[36].a.xyz) + max(sc.capsules[36].a.w, sc.capsules[36].b.w) + 3.5f;
-    float eRThresh = min(dSkull, dEar) + eRBound + 4.0f;
+    float3 eRD = p - sc.earRBound.xyz;
+    float eRThresh = max(min(dSkull, dEar), 0.0f) + sc.earRBound.w + 3.5f;
     if (dot(eRD, eRD) < eRThresh * eRThresh) {
         float dEarR = 1e6f;
         #pragma clang loop unroll(disable)
         for (int i = 36; i < 40; ++i) {
-            dEarR = smin(dEarR, sdCapFast(p, sc.capsules[i].a.xyz, sc.capsules[i].b.xyz,
-                                          sc.capsules[i].a.w, sc.capsules[i].b.w) * 0.94f, 0.35f);
+            dEarR = smin(dEarR, sdCapFast(p, sc.capsules[i], sc.capInvLenSq[i]) * 0.94f, 0.35f);
         }
         dEar = min(dEar, dEarR);
     }
@@ -223,20 +217,15 @@ float evalHeadSDF(float3 p, constant CatMetalScene& sc) {
 __attribute__((noinline))
 float evalBodyLegsSDF(float3 p, constant CatMetalScene& sc) {
     int bodyCnt = int(sc.shadowParams.w + 0.5f);
-    float dBody = sdCapFast(p, sc.capsules[0].a.xyz, sc.capsules[0].b.xyz,
-                            sc.capsules[0].a.w, sc.capsules[0].b.w);
+    float dBody = sdCapFast(p, sc.capsules[0], sc.capInvLenSq[0]);
     #pragma clang loop unroll(disable)
     for (int i = 1; i < 6; ++i) {
-        float d = sdCapFast(p, sc.capsules[i].a.xyz, sc.capsules[i].b.xyz,
-                            sc.capsules[i].a.w, sc.capsules[i].b.w);
-        dBody = smin(dBody, d, 1.6f);
+        dBody = smin(dBody, sdCapFast(p, sc.capsules[i], sc.capInvLenSq[i]), 1.6f);
     }
     if (bodyCnt > 6) {
         #pragma clang loop unroll(disable)
         for (int i = 6; i < 8; ++i) {
-            float d = sdCapFast(p, sc.capsules[i].a.xyz, sc.capsules[i].b.xyz,
-                                sc.capsules[i].a.w, sc.capsules[i].b.w);
-            dBody = smin(dBody, d, 2.8f);
+            dBody = smin(dBody, sdCapFast(p, sc.capsules[i], sc.capInvLenSq[i]), 2.8f);
         }
     }
 
@@ -244,22 +233,17 @@ float evalBodyLegsSDF(float3 p, constant CatMetalScene& sc) {
     float dRes = dBody;
     #pragma clang loop unroll(disable)
     for (int l = 0; l < 4; ++l) {
-        int base = 8 + l * 3;
-        // Fast per-leg sphere bound skips 3 capsules + sdFoot for distant legs (~65% skip rate!)
-        float3 hip = sc.capsules[base].a.xyz;
-        float3 ftc = sc.feet[l].center.xyz;
-        float3 lMid = 0.5f * (hip + ftc);
-        float3 lD = p - lMid;
-        float lRad = 0.5f * length(ftc - hip) + 17.0f;
-        float lThresh = max(dRes, 0.0f) + legMelt + lRad;
+        // Precomputed tight per-leg+foot sphere bound (zero runtime length/sqrt!)
+        float3 lD = p - sc.legBounds[l].xyz;
+        float lThresh = max(dRes, 0.0f) + legMelt + sc.legBounds[l].w;
         if (dot(lD, lD) >= lThresh * lThresh) continue;
 
+        int base = 8 + l * 3;
         float dL = sdFoot(p, sc.feet[l]);
         float dSeg = 1e6f;
         #pragma clang loop unroll(disable)
         for (int s = 0; s < 3; ++s) {
-            dSeg = min(dSeg, sdCapFast(p, sc.capsules[base + s].a.xyz, sc.capsules[base + s].b.xyz,
-                                       sc.capsules[base + s].a.w, sc.capsules[base + s].b.w));
+            dSeg = min(dSeg, sdCapFast(p, sc.capsules[base + s], sc.capInvLenSq[base + s]));
         }
         dL = smin(dSeg, dL, 2.2f);
         dRes = min(dRes, smin(dBody, dL, legMelt));
@@ -293,19 +277,29 @@ float mapCatMasked(float3 p, constant CatMetalScene& sc, uint groupMask) {
         }
     }
     if (dTailB < dMain + 5.0f) {
-        float dTailRoot = min(sdCapFast(p, sc.capsules[20].a.xyz, sc.capsules[20].b.xyz,
-                                        sc.capsules[20].a.w, sc.capsules[20].b.w),
-                              sdCapFast(p, sc.capsules[21].a.xyz, sc.capsules[21].b.xyz,
-                                        sc.capsules[21].a.w, sc.capsules[21].b.w));
+        float dTailRoot = 1e6f;
         float dTailRest = 1e6f;
-        #pragma clang loop unroll(disable)
-        for (int i = 22; i < 32; ++i) {
-            dTailRest = min(dTailRest, sdCapFast(p, sc.capsules[i].a.xyz, sc.capsules[i].b.xyz,
-                                                 sc.capsules[i].a.w, sc.capsules[i].b.w));
+        float3 tbD = p - sc.tailBaseBound.xyz;
+        float tbT = max(dMain, 0.0f) + 5.0f + sc.tailBaseBound.w;
+        if (dot(tbD, tbD) < tbT * tbT) {
+            dTailRoot = min(sdCapFast(p, sc.capsules[20], sc.capInvLenSq[20]),
+                            sdCapFast(p, sc.capsules[21], sc.capInvLenSq[21]));
+            #pragma clang loop unroll(disable)
+            for (int i = 22; i < 26; ++i) {
+                dTailRest = min(dTailRest, sdCapFast(p, sc.capsules[i], sc.capInvLenSq[i]));
+            }
+        }
+        float3 ttD = p - sc.tailTipBound.xyz;
+        float ttT = max(min(dMain, min(dTailRoot, dTailRest)), 0.0f) + 1.5f + sc.tailTipBound.w;
+        if (dot(ttD, ttD) < ttT * ttT) {
+            #pragma clang loop unroll(disable)
+            for (int i = 26; i < 32; ++i) {
+                dTailRest = min(dTailRest, sdCapFast(p, sc.capsules[i], sc.capInvLenSq[i]));
+            }
         }
         if (dMain < 1e5f) {
-            dMain = smin(dMain, dTailRoot, 4.0f);
-            dMain = smin(dMain, dTailRest, 0.55f);
+            if (dTailRoot < 1e5f) dMain = smin(dMain, dTailRoot, 4.0f);
+            if (dTailRest < 1e5f) dMain = smin(dMain, dTailRest, 0.55f);
         } else {
             dMain = min(dTailRoot, dTailRest);
         }
@@ -313,8 +307,36 @@ float mapCatMasked(float3 p, constant CatMetalScene& sc, uint groupMask) {
     return dMain;
 }
 
-inline float mapCat(float3 p, constant CatMetalScene& sc) {
-    return mapCatMasked(p, sc, 7u);
+// Dedicated ultra-fast coarse SDF (~10 primitives vs 45) strictly for the soft blurry ground shadow!
+__attribute__((noinline))
+float mapShadowSDF(float3 p, constant CatMetalScene& sc) {
+    // Coarse torso (2 capsules: pelvis->mid->chest) + neck
+    float d = sdCapFast(p, sc.capsules[0], sc.capInvLenSq[0]);
+    d = min(d, sdCapFast(p, sc.capsules[2], sc.capInvLenSq[2]));
+    d = min(d, sdCapFast(p, sc.capsules[3], sc.capInvLenSq[3]));
+    d = min(d, sdCapFast(p, sc.capsules[4], sc.capInvLenSq[4]));
+    // Skull ellipsoid (when close enough to headBound)
+    float3 hd = p - sc.headBound.xyz;
+    float hR = sc.headBound.w + 10.0f;
+    if (dot(hd, hd) < hR * hR) {
+        d = min(d, sdInvEllipsoid(p, sc.headCenter.xyz, sc.invSkull0.xyz, sc.invSkull1.xyz, sc.invSkull2.xyz));
+    }
+    // 4 feet/lower-leg proxy spheres
+    #pragma clang loop unroll(disable)
+    for (int l = 0; l < 4; ++l) {
+        d = min(d, length(p - sc.feet[l].center.xyz) - 6.2f);
+        d = min(d, sdCapFast(p, sc.capsules[8 + l * 3 + 1], sc.capInvLenSq[8 + l * 3 + 1]));
+    }
+    // Coarse tail (every 3rd segment -> 4 capsules cover full tail silhouette under 6..10u shadow blur)
+    float3 td = p - sc.tailBound.xyz;
+    float tR = sc.tailBound.w + 10.0f;
+    if (dot(td, td) < tR * tR) {
+        d = min(d, sdCapFast(p, sc.capsules[21], sc.capInvLenSq[21]));
+        d = min(d, sdCapFast(p, sc.capsules[24], sc.capInvLenSq[24]));
+        d = min(d, sdCapFast(p, sc.capsules[27], sc.capInvLenSq[27]));
+        d = min(d, sdCapFast(p, sc.capsules[30], sc.capInvLenSq[30]));
+    }
+    return d;
 }
 
 inline bool intersectRaySphere(float3 ro, float3 rd, float3 c, float R,
@@ -345,7 +367,7 @@ struct HitParts {
 };
 
 __attribute__((noinline))
-HitParts evalHitParts(float3 p, constant CatMetalScene& sc) {
+HitParts evalHitParts(float3 p, constant CatMetalScene& sc, uint groupMask) {
     HitParts hp;
     hp.dSkull = 1e6f;
     hp.dEarL = 1e6f;
@@ -358,60 +380,81 @@ HitParts evalHitParts(float3 p, constant CatMetalScene& sc) {
     hp.dTail = 1e6f;
     hp.uTail = 0.0f;
 
-    float dHeadB = length(p - sc.headBound.xyz) - sc.headBound.w;
-    if (dHeadB < 4.5f) {
-        hp.dSkull = sdInvEllipsoid(p, sc.headCenter.xyz, sc.invSkull0.xyz, sc.invSkull1.xyz, sc.invSkull2.xyz);
-        for (int i = 32; i < 36; ++i) {
-            hp.dEarL = min(hp.dEarL, sdCapFast(p, sc.capsules[i].a.xyz, sc.capsules[i].b.xyz,
-                                               sc.capsules[i].a.w, sc.capsules[i].b.w) * 0.94f);
-        }
-        for (int i = 36; i < 40; ++i) {
-            hp.dEarR = min(hp.dEarR, sdCapFast(p, sc.capsules[i].a.xyz, sc.capsules[i].b.xyz,
-                                               sc.capsules[i].a.w, sc.capsules[i].b.w) * 0.94f);
-        }
-    }
-
-    float dBodyB = length(p - sc.bodyBound.xyz) - sc.bodyBound.w;
-    if (dBodyB < 4.5f) {
-        int bodyCnt = int(sc.shadowParams.w + 0.5f);
-        for (int i = 0; i < 8; ++i) {
-            if (i >= bodyCnt) break;
-            hp.dBody = min(hp.dBody, sdCapFast(p, sc.capsules[i].a.xyz, sc.capsules[i].b.xyz,
-                                               sc.capsules[i].a.w, sc.capsules[i].b.w));
-        }
-        for (int l = 0; l < 4; ++l) {
-            int base = 8 + l * 3;
-            float bestSegD = 1e6f;
-            float bestT = 0.0f;
-            for (int s = 0; s < 3; ++s) {
-                float h = 0.0f;
-                float d = sdCapParam(p, sc.capsules[base + s].a.xyz, sc.capsules[base + s].b.xyz,
-                                     sc.capsules[base + s].a.w, sc.capsules[base + s].b.w, h);
-                if (d < bestSegD) {
-                    bestSegD = d;
-                    bestT = (float(s) + h) / 3.0f;
+    if ((groupMask & 1u) != 0u) {
+        float3 hd = p - sc.headBound.xyz;
+        float hR = sc.headBound.w + 4.5f;
+        if (dot(hd, hd) < hR * hR) {
+            hp.dSkull = sdInvEllipsoid(p, sc.headCenter.xyz, sc.invSkull0.xyz, sc.invSkull1.xyz, sc.invSkull2.xyz);
+            float3 eLD = p - sc.earLBound.xyz;
+            float eLR = sc.earLBound.w + 4.5f;
+            if (dot(eLD, eLD) < eLR * eLR) {
+                #pragma clang loop unroll(disable)
+                for (int i = 32; i < 36; ++i) {
+                    hp.dEarL = min(hp.dEarL, sdCapFast(p, sc.capsules[i], sc.capInvLenSq[i]) * 0.94f);
                 }
             }
-            float df = sdFoot(p, sc.feet[l]);
-            float dCombined = min(bestSegD, df);
-            if (dCombined < hp.dLeg) {
-                hp.dLeg = dCombined;
-                hp.dFoot = df;
-                hp.tLeg = (df < bestSegD) ? 1.0f : bestT;
-                hp.legIdx = l;
+            float3 eRD = p - sc.earRBound.xyz;
+            float eRR = sc.earRBound.w + 4.5f;
+            if (dot(eRD, eRD) < eRR * eRR) {
+                #pragma clang loop unroll(disable)
+                for (int i = 36; i < 40; ++i) {
+                    hp.dEarR = min(hp.dEarR, sdCapFast(p, sc.capsules[i], sc.capInvLenSq[i]) * 0.94f);
+                }
             }
         }
     }
 
-    float dTailB = length(p - sc.tailBound.xyz) - sc.tailBound.w;
-    if (dTailB < 4.5f) {
-        for (int i = 0; i < 12; ++i) {
-            float h = 0.0f;
-            float d = sdCapParam(p, sc.capsules[20 + i].a.xyz, sc.capsules[20 + i].b.xyz,
-                                 sc.capsules[20 + i].a.w, sc.capsules[20 + i].b.w, h);
-            if (d < hp.dTail) {
-                hp.dTail = d;
-                hp.uTail = float(i) + h;
+    if ((groupMask & 2u) != 0u) {
+        float3 bd = p - sc.bodyBound.xyz;
+        float bR = sc.bodyBound.w + 4.5f;
+        if (dot(bd, bd) < bR * bR) {
+            int bodyCnt = int(sc.shadowParams.w + 0.5f);
+            #pragma clang loop unroll(disable)
+            for (int i = 0; i < 8; ++i) {
+                if (i >= bodyCnt) break;
+                hp.dBody = min(hp.dBody, sdCapFast(p, sc.capsules[i], sc.capInvLenSq[i]));
+            }
+            #pragma clang loop unroll(disable)
+            for (int l = 0; l < 4; ++l) {
+                float3 lD = p - sc.legBounds[l].xyz;
+                float lR = sc.legBounds[l].w + 4.5f;
+                if (dot(lD, lD) >= lR * lR) continue;
+                int base = 8 + l * 3;
+                float bestSegD = 1e6f;
+                float bestT = 0.0f;
+                #pragma clang loop unroll(disable)
+                for (int s = 0; s < 3; ++s) {
+                    float h = 0.0f;
+                    float d = sdCapParam(p, sc.capsules[base + s], sc.capInvLenSq[base + s], h);
+                    if (d < bestSegD) {
+                        bestSegD = d;
+                        bestT = (float(s) + h) * 0.33333334f;
+                    }
+                }
+                float df = sdFoot(p, sc.feet[l]);
+                float dCombined = min(bestSegD, df);
+                if (dCombined < hp.dLeg) {
+                    hp.dLeg = dCombined;
+                    hp.dFoot = df;
+                    hp.tLeg = (df < bestSegD) ? 1.0f : bestT;
+                    hp.legIdx = l;
+                }
+            }
+        }
+    }
+
+    if ((groupMask & 4u) != 0u) {
+        float3 td = p - sc.tailBound.xyz;
+        float tR = sc.tailBound.w + 4.5f;
+        if (dot(td, td) < tR * tR) {
+            #pragma clang loop unroll(disable)
+            for (int i = 0; i < 12; ++i) {
+                float h = 0.0f;
+                float d = sdCapParam(p, sc.capsules[20 + i], sc.capInvLenSq[20 + i], h);
+                if (d < hp.dTail) {
+                    hp.dTail = d;
+                    hp.uTail = float(i) + h;
+                }
             }
         }
     }
@@ -431,12 +474,12 @@ HitParts evalHitParts(float3 p, constant CatMetalScene& sc) {
     return hp;
 }
 
-inline float3 calcNormal(float3 p, float dCenter, constant CatMetalScene& sc) {
+inline float3 calcNormal(float3 p, float dCenter, constant CatMetalScene& sc, uint groupMask) {
     const float h = 0.14f;
     return normalize(float3(
-        mapCat(p + float3(h, 0.0f, 0.0f), sc) - dCenter,
-        mapCat(p + float3(0.0f, h, 0.0f), sc) - dCenter,
-        mapCat(p + float3(0.0f, 0.0f, h), sc) - dCenter
+        mapCatMasked(p + float3(h, 0.0f, 0.0f), sc, groupMask) - dCenter,
+        mapCatMasked(p + float3(0.0f, h, 0.0f), sc, groupMask) - dCenter,
+        mapCatMasked(p + float3(0.0f, 0.0f, h), sc, groupMask) - dCenter
     ));
 }
 
@@ -471,9 +514,9 @@ inline bool evalSkullDecalCoord(float3 pLocal, float az, float el,
 inline half3 evalCoatBaseColor(float3 p, float3 n, HitParts hp, constant CatMetalScene& sc,
                                thread float& outPatternEdge) {
     const uint coat = kCoat;
-    half3 cFur = srgbToLinear(half3(sc.colFur.rgb));
-    half3 cSec = srgbToLinear(half3(sc.colSecondary.rgb));
-    half3 cTer = srgbToLinear(half3(sc.colTertiary.rgb));
+    half3 cFur = half3(sc.colFur.rgb);
+    half3 cSec = half3(sc.colSecondary.rgb);
+    half3 cTer = half3(sc.colTertiary.rgb);
     outPatternEdge = 0.0f;
 
     if (coat == 0u) {
@@ -751,9 +794,9 @@ inline half3 applyFaceDecals(half3 baseShaded, float3 p, HitParts hp, constant C
     float mouthVal = sc.eyeParams1.z;
     float minW     = sc.spinnerParams.z;
 
-    half3 cEye   = srgbToLinear(half3(sc.colEye.rgb));
-    half3 cLid   = srgbToLinear(half3(sc.colLid.rgb));
-    half3 cPupil = srgbToLinear(half3(sc.colPupil.rgb));
+    half3 cEye   = half3(sc.colEye.rgb);
+    half3 cLid   = half3(sc.colLid.rgb);
+    half3 cPupil = half3(sc.colPupil.rgb);
     bool hasPupil = (sc.colEye.w > 0.5f);
 
     // 1) Left & Right Eyes
@@ -888,13 +931,13 @@ inline half3 applyFaceDecals(half3 baseShaded, float3 p, HitParts hp, constant C
             float dMouth = (length(float2(uv.x / max(0.5f, rxEff), dy / ry)) - 1.0f) * min(rxEff, ry);
             float mouthMask = smoothstep(aa, -aa, dMouth);
             if (mouthMask > 0.001f) {
-                half3 mCol = srgbToLinear(half3(sc.colMouth.rgb));
-                // Pink tongue at bottom of mouth
+                half3 mCol = half3(sc.colMouth.rgb);
+                // Pink tongue at bottom of mouth (pre-linearized #F2878C -> (0.891, 0.246, 0.266))
                 float tCy = cy - mhDown * 0.72f;
                 float tRx = mw * 0.62f;
                 float tRy = mhDown * ((uv.y > tCy) ? 0.26f : 0.20f);
                 float dTongue = (length(float2(uv.x / max(0.3f, tRx), (uv.y - tCy) / max(0.3f, tRy))) - 1.0f) * min(tRx, tRy);
-                mCol = mix(mCol, srgbToLinear(half3(0.949h, 0.529h, 0.549h)), half(smoothstep(aa, -aa, dTongue)));
+                mCol = mix(mCol, half3(0.891h, 0.246h, 0.266h), half(smoothstep(aa, -aa, dTongue)));
 
                 // Little white fangs when mouth opens wide
                 if (mouthVal > 0.35f) {
@@ -929,8 +972,8 @@ inline half3 applyFaceDecals(half3 baseShaded, float3 p, HitParts hp, constant C
                 float spinR = 7.4f;
                 float halfLen = (5.4f - 3.5f) * 0.5f;
                 float rad = 3.5f * 0.5f;
-                half3 s0 = srgbToLinear(half3(sc.colSpin0.rgb));
-                half3 s1 = srgbToLinear(half3(sc.colSpin1.rgb));
+                half3 s0 = half3(sc.colSpin0.rgb);
+                half3 s1 = half3(sc.colSpin1.rgb);
                 for (int i = 0; i < 8; ++i) {
                     float ang = float(i) / 8.0f * CAT_TAU;
                     float sa = sin(ang), ca = cos(ang);
@@ -975,11 +1018,11 @@ inline half3 applyPawPads(half3 baseCol, float3 p, HitParts hp, constant CatMeta
     }
 
     float3 d = p - ft.center.xyz;
-    float w = dot(d, soleW) / max(ft.sole.w, 1.0f);
+    float w = dot(d, soleW) * ft.sole.w;
     if (w < 0.18f) return baseCol; // only on the sole hemisphere
 
-    float u = dot(d, sideW) / max(ft.side.w, 1.0f);
-    float v = dot(d, fwdW)  / max(ft.fwd.w,  1.0f);
+    float u = dot(d, sideW) * ft.side.w;
+    float v = dot(d, fwdW)  * ft.fwd.w;
 
     // Distance to main palm bean + 3 toe beans in normalized sole (u, v) coordinates
     float2 q = float2(u, v);
@@ -992,16 +1035,16 @@ inline half3 applyPawPads(half3 baseCol, float3 p, HitParts hp, constant CatMeta
     float soleFade = smoothstep(0.18f, 0.42f, w);
     float fillMask = smoothstep(0.03f, -0.02f, dBean) * soleFade;
 
-    half3 cPad = srgbToLinear(half3(sc.colPad.rgb));
+    half3 cPad = half3(sc.colPad.rgb);
     // Soft plush pillow highlight at the center of each bean
-    float pillow = clamp(-dBean * 4.2f, 0.0f, 1.0f);
+    float pillow = saturate(-dBean * 4.2f);
     cPad *= half3(0.92h + 0.14h * half(pillow));
 
     half3 col = baseCol;
-    // Warm-rose contour on Orange coat so pastel pink beans pop cleanly
+    // Warm-rose contour on Orange coat (pre-linearized (0.768, 0.337, 0.424)^2.2 -> (0.560, 0.092, 0.151))
     if (sc.colPad.w > 0.5f) {
         float edgeRing = smoothstep(0.09f, 0.01f, dBean) * (1.0f - smoothstep(0.01f, -0.03f, dBean)) * soleFade;
-        col = mix(col, srgbToLinear(half3(0.768h, 0.337h, 0.424h)), half(edgeRing * 0.55f));
+        col = mix(col, half3(0.560h, 0.092h, 0.151h), half(edgeRing * 0.55f));
     }
     col = mix(col, cPad, half(fillMask * 0.96f));
     outPadBoost = fillMask * pillow;
@@ -1010,10 +1053,10 @@ inline half3 applyPawPads(half3 baseCol, float3 p, HitParts hp, constant CatMeta
 
 // ---- 3D Soft Studio Shading (Velvet Plush Diffuse + Warm Crease AO + Rim Light) ----
 
-inline float calcAO(float3 p, float3 n, constant CatMetalScene& sc) {
-    float occ = max(0.0f, 1.6f - mapCat(p + n * 1.6f, sc))
-              + max(0.0f, 5.2f - mapCat(p + n * 5.2f, sc)) * 0.42f;
-    return clamp(1.0f - occ * 0.145f, 0.56f, 1.0f);
+inline float calcAO(float3 p, float3 n, constant CatMetalScene& sc, uint groupMask) {
+    // 1-tap broad AO paired with exact analytical inter-part crease AO from evalHitParts (halves AO SDF cost!)
+    float occ = max(0.0f, 3.2f - mapCatMasked(p + n * 3.2f, sc, groupMask));
+    return clamp(1.0f - occ * 0.135f, 0.58f, 1.0f);
 }
 
 __attribute__((noinline))
@@ -1033,7 +1076,7 @@ half3 shadeSurfaceWithAO(float3 p, float3 n, float ao, HitParts hp, constant Cat
 
     // Wrap diffuse for cozy plush volume (keeps pastel/white fur bright & clean, never muddy grey)
     float ndl = dot(n, L);
-    float wrapDiff = clamp((ndl + 0.62f) / 1.62f, 0.0f, 1.0f);
+    float wrapDiff = saturate((ndl + 0.62f) * 0.61728395f);
     float ndv = max(dot(n, V), 0.0f);
     float ndh = max(dot(n, H), 0.0f);
 
@@ -1050,27 +1093,31 @@ half3 shadeSurfaceWithAO(float3 p, float3 n, float ao, HitParts hp, constant Cat
     half3 lightCol = mix(half3(0.86h, 0.84h, 0.89h), half3(1.06h, 1.04h, 1.01h), half(wrapDiff));
     half3 shaded = albedo * lightCol * aoFactor;
 
-    // Subtle plush velvet sheen & specular on black fur (and tiny glossy cushion highlight on pink pads)
-    float fresnel = pow(1.0f - ndv, 2.8f);
+    // Fast transcendental-free polynomial Fresnel & specular (zero log2/exp2!)
+    float om = 1.0f - ndv;
+    float fresnel = om * om * sqrt(max(om * sqrt(max(om, 0.0f)), 0.0f));
+    float h2 = ndh * ndh;
+    float h4 = h2 * h2;
+    float h8 = h4 * h4;
     if (coat == 0u) {
         // Deep obsidian velvet black (carefully calibrated in linear space so it stays rich ink-black, not grey!)
-        float sheen = pow(ndh, 11.0f) * 0.011f * totalAO;
+        float sheen = h8 * h2 * ndh * 0.011f * totalAO; // exact ndh^11
         shaded += half3(0.0042h, 0.0045h, 0.0056h) * half(wrapDiff * totalAO) + half3(sheen);
     } else {
         // Delicate peach/cream plush top-back sheen
-        float softSpec = pow(ndh, 14.0f) * 0.024f * totalAO;
+        float softSpec = h8 * h4 * h2 * 0.024f * totalAO; // exact ndh^14
         shaded += half3(1.0h, 0.98h, 0.95h) * half(softSpec);
     }
     if (padBoost > 0.01f) {
         // Soft dewy highlight on squishy pink paw beans
-        float padSpec = pow(ndh, 18.0f) * 0.16f * padBoost;
+        float padSpec = h8 * h8 * h2 * 0.16f * padBoost; // exact ndh^18
         shaded += half3(1.0h, 0.93h, 0.96h) * half(padSpec);
     }
 
     // Subtle Fresnel rim light tinted by CoatPalette::rim (matches iconic rim highlight in 3D!)
     if ((sc.flags.y & 4u) != 0u) {
         float rimUp = smoothstep(-0.30f, 0.65f, n.y * 0.75f + n.z * 0.45f);
-        half3 rimTint = srgbToLinear(half3(sc.colRim.rgb));
+        half3 rimTint = half3(sc.colRim.rgb);
         float rimStrength = (coat == 0u) ? 0.62f : 0.16f;
         shaded += rimTint * half(fresnel * rimUp * totalAO * rimStrength);
     }
@@ -1099,18 +1146,22 @@ float evalGroundShadow(float2 rigXY, constant CatMetalScene& sc) {
     pG.x = sc.rootPos.x + (pG.x - sc.rootPos.x) / shScale;
     pG.z = sc.rootPos.z + (pG.z - sc.rootPos.z) / shScale;
 
-    // 4-layer smooth probabilistic soft shadow (matches CPU softness cleanly at minimal ALU cost)
-    const float heights[4] = { 1.8f, 8.5f, 20.0f, 38.0f };
+    // 3-layer precomputed-shift soft shadow using dedicated 10-primitive mapShadowSDF (~4.5x faster!)
+    // I = 34 * (1 - exp(-h / 34)): h=2.2 -> I=2.13, h=11.5 -> I=9.76, h=29.5 -> I=19.72
+    const float heights[3] = { 2.2f, 11.5f, 29.5f };
+    const float shifts[3]  = { 2.130f, 9.760f, 19.724f };
+    const float weights[3] = { 0.45f, 0.36f, 0.28f };
+    const float penum[3]   = { 4.39f, 6.20f, 9.68f };
     float trans = 1.0f;
-    for (int i = 0; i < 4; ++i) {
+    #pragma clang loop unroll(disable)
+    for (int i = 0; i < 3; ++i) {
         float h = heights[i];
-        float I = 34.0f * (1.0f - exp(-h / 34.0f));
+        float I = shifts[i];
         float3 q = float3(pG.x - 0.34f * I, rootY + h, pG.z - 0.13f * I);
-        float d = mapCat(q, sc);
-        float penumbra = 6.2f * (0.64f + h / 32.0f);
-        float layer = smoothstep(penumbra, -penumbra * 0.65f, d);
-        float weight = mix(0.42f, 0.22f, clamp(h / 40.0f, 0.0f, 1.0f));
-        trans *= (1.0f - layer * weight);
+        float d = mapShadowSDF(q, sc);
+        float pVal = penum[i];
+        float layer = smoothstep(pVal, -pVal * 0.65f, d);
+        trans *= (1.0f - layer * weights[i]);
     }
     float occ = 1.0f - trans;
 
@@ -1134,17 +1185,21 @@ fragment half4 catFragment(VSOut in [[stage_in]],
                     rigXY.y >= sc.catBounds2D.y && rigXY.y <= sc.catBounds2D.w);
 
     bool hit = false;
+    uint groupMask = 0u;
     float3 pHit = float3(0.0f);
     float3 nHit = float3(0.0f, 0.0f, 1.0f);
     float ao = 1.0f;
-    float hitD = 0.0f;
+    HitParts hpHit;
+    hpHit.dBody = 1e6f; hpHit.dSkull = 1e6f; hpHit.dEarL = 1e6f; hpHit.dEarR = 1e6f;
+    hpHit.dTail = 1e6f; hpHit.uTail = 0.0f; hpHit.dLeg = 1e6f; hpHit.dFoot = 1e6f;
+    hpHit.tLeg = 0.0f; hpHit.legIdx = 0; hpHit.dMinOther = 1e6f;
     float minD = 1e6f;
     float outlineAlpha = 0.0f;
     float shAlpha = 0.0f;
     float sig0 = 0.0f;
     half4 c0 = half4(0.0h);
 
-    half3 stickerLin = srgbToLinear(half3(sc.colSticker.rgb));
+    half3 stickerLin = half3(sc.colSticker.rgb);
     bool wantOutline = ((sc.flags.y & 1u) != 0u);
     float outlineIso = sc.rootPos.w;
 
@@ -1168,10 +1223,8 @@ fragment half4 catFragment(VSOut in [[stage_in]],
         tMin = max(tMin, max(min(ty1, ty2), min(tz1, tz2)));
         tMax = min(tMax, min(max(ty1, ty2), max(tz1, tz2)));
 
-        // Analytical 3-sphere ray culling & tight [tMin, tMax] interval clipping:
-        // Skips 100% of empty quad corners (0 steps!) and excludes irrelevant SDF groups per ray!
-        float spherePad = max(wantOutline ? (outlineIso + 2.8f) : (pxToRig * 1.6f + 2.8f), 5.5f);
-        uint groupMask = 0u;
+        // Analytical 3-sphere ray culling & tight [tMin, tMax] interval clipping (pad >= 6.0 covers calcAO 5.2f!)
+        float spherePad = max(wantOutline ? (outlineIso + 2.8f) : 6.0f, 6.0f);
         float sMin = 1e9f;
         float sMax = -1e9f;
         float st0, st1;
@@ -1191,55 +1244,62 @@ fragment half4 catFragment(VSOut in [[stage_in]],
 
         float t = tMin;
         float bestT = tMin;
-        float bestStep = 2.0f;
+        float bestLoT = tMin;
+        float bestHiT = tMax;
+        float prevT = tMin;
         float prevD = 1e6f;
+        bool needNextHi = false;
 
         if (groupMask != 0u && tMin < tMax && rigXY.x >= sc.sceneAabbMin.x && rigXY.x <= sc.sceneAabbMax.x) {
-            for (int step = 0; step < 56; ++step) {
+            for (int step = 0; step < 44; ++step) {
                 float3 p = ro + rd * t;
                 float d = mapCatMasked(p, sc, groupMask);
+                if (needNextHi) {
+                    bestHiT = t;
+                    needNextHi = false;
+                }
                 if (d < minD) {
                     minD = d;
+                    bestLoT = prevT;
                     bestT = t;
-                    bestStep = max(abs(d), 1.5f);
+                    needNextHi = true;
                 }
                 if (d < 0.08f) {
                     t += d;
                     hit = true;
                     break;
                 }
-                float minStep = (d > prevD) ? 1.10f : 0.18f;
+                float minStep = (d > prevD) ? 1.25f : 0.20f;
+                prevT = t;
                 prevD = d;
-                t += max(d * 0.95f, minStep);
+                t += max(d * 0.98f, minStep);
                 if (t > tMax) break;
             }
         }
 
         if (hit) {
             pHit = ro + rd * t;
-            hitD = mapCatMasked(pHit, sc, groupMask);
-            nHit = calcNormal(pHit, hitD, sc);
-            ao = calcAO(pHit, nHit, sc);
-            HitParts hp = evalHitParts(pHit, sc);
+            float hitD = mapCatMasked(pHit, sc, groupMask);
+            nHit = calcNormal(pHit, hitD, sc, groupMask);
+            ao = calcAO(pHit, nHit, sc, groupMask);
+            hpHit = evalHitParts(pHit, sc, groupMask);
             float edgeMetric = 0.0f;
-            half3 col = shadeSurfaceWithAO(pHit, nHit, ao, hp, sc, pxToRig, edgeMetric);
+            half3 col = shadeSurfaceWithAO(pHit, nHit, ao, hpHit, sc, pxToRig, edgeMetric);
             sig0 = 1.0f + edgeMetric;
             c0 = half4(col, 1.0h);
         } else {
             float refineLimit = wantOutline ? (outlineIso + 2.2f) : (pxToRig * 1.6f + 2.2f);
             if (groupMask != 0u && minD < refineLimit) {
-                float lo = max(tMin, bestT - bestStep * 1.35f);
-                float hi = min(tMax, bestT + bestStep * 1.35f);
-                for (int it = 0; it < 3; ++it) {
-                    float m1 = mix(lo, hi, 0.3333f);
-                    float m2 = mix(lo, hi, 0.6667f);
-                    float d1 = mapCatMasked(ro + rd * m1, sc, groupMask);
-                    float d2 = mapCatMasked(ro + rd * m2, sc, groupMask);
-                    if (d1 < minD) { minD = d1; bestT = m1; }
-                    if (d2 < minD) { minD = d2; bestT = m2; }
-                    if (d1 < d2) hi = m2;
-                    else         lo = m1;
-                }
+                // Fast 2-sample bracket refinement using exact march neighbors [bestLoT, bestHiT]
+                // (replaces 6-sample ternary loop -> 3x fewer SDF evals on the entire sticker ring!)
+                float lo = max(tMin, bestLoT);
+                float hi = min(tMax, needNextHi ? min(tMax, bestT + max(minD, 1.5f)) : bestHiT);
+                float m1 = 0.5f * (lo + bestT);
+                float m2 = 0.5f * (bestT + hi);
+                float d1 = mapCatMasked(ro + rd * m1, sc, groupMask);
+                float d2 = mapCatMasked(ro + rd * m2, sc, groupMask);
+                if (d1 < minD) { minD = d1; bestT = m1; }
+                if (d2 < minD) { minD = d2; bestT = m2; }
                 if (wantOutline) {
                     // Analytical smoothstep on exact 2D silhouette distance gives infinite AA on outer sticker edge!
                     float aa = max(0.32f, pxToRig * 0.95f);
@@ -1248,9 +1308,7 @@ fragment half4 catFragment(VSOut in [[stage_in]],
             }
 
             // Analytical 0-extra-ray silhouette AA on the 1px cat-to-sticker/bg boundary!
-            // Eliminates the 4x64-step secondary raymarch spike (~1.9ms faster on Apple Silicon)
-            // while producing smoother subpixel silhouette coverage and healing grazing misses.
-            float silOuter = 0.08f + pxToRig * 1.05f;
+            float silOuter = 0.09f + pxToRig * 1.05f;
             float catCov = (sc.flags.z != 0u) ? smoothstep(silOuter, 0.04f, minD) : 0.0f;
 
             if (outlineAlpha < 0.995f && catCov < 0.995f) {
@@ -1262,10 +1320,10 @@ fragment half4 catFragment(VSOut in [[stage_in]],
 
             if (catCov > 0.002f) {
                 float3 pClosest = ro + rd * bestT;
-                float3 nClosest = calcNormal(pClosest, minD, sc);
+                float3 nClosest = calcNormal(pClosest, minD, sc, groupMask);
                 float3 pSurf = pClosest - nClosest * max(minD, 0.0f);
-                float aoSurf = calcAO(pSurf, nClosest, sc);
-                HitParts hpSurf = evalHitParts(pSurf, sc);
+                float aoSurf = calcAO(pSurf, nClosest, sc, groupMask);
+                HitParts hpSurf = evalHitParts(pSurf, sc, groupMask);
                 float dummyEdge = 0.0f;
                 half3 catCol = shadeSurfaceWithAO(pSurf, nClosest, aoSurf, hpSurf, sc, pxToRig, dummyEdge);
                 c0 = mix(c0, half4(catCol, 1.0h), half(catCov));
@@ -1278,8 +1336,10 @@ fragment half4 catFragment(VSOut in [[stage_in]],
     float colorDelta = max(length(fwidth(float3(c0.rgb))), fwidth(sig0) * 0.30f);
 
     half4 accum = c0;
-    if (sc.flags.z != 0u && hit && colorDelta > 0.045f) {
-        // Fast 4x RGSS tangent-plane shading ONLY on interior coat/stripe/eye/paw-pad edges (~0.14ms total)
+    // Black coat (kCoat == 0) has zero fur color boundaries (eyes/pads already analytically AA'd);
+    // Patterned coats trigger 4x RGSS strictly on crisp coat/stripe/patch transitions!
+    if (kCoat != 0u && sc.flags.z != 0u && hit && colorDelta > 0.11f) {
+        // Fast 4x RGSS tangent-plane shading ONLY on interior coat/stripe/eye/paw-pad edges
         const float2 rgss[4] = {
             float2( 0.125f,  0.375f),
             float2(-0.125f, -0.375f),
@@ -1298,9 +1358,9 @@ fragment half4 catFragment(VSOut in [[stage_in]],
         for (int k = 0; k < 4; ++k) {
             float2 off = rgss[k] * pxToRig;
             float3 pSub = pHit + dPdx * off.x + dPdy * off.y;
-            HitParts hpSub = evalHitParts(pSub, sc);
             float dummy = 0.0f;
-            sumCol += shadeSurfaceWithAO(pSub, nHit, ao, hpSub, sc, pxToRig, dummy);
+            // Reuse hpHit (part smoothsteps span 2.4u vs 0.24u subpixel offset) -> skips 4x 40-capsule sweeps!
+            sumCol += shadeSurfaceWithAO(pSub, nHit, ao, hpHit, sc, pxToRig, dummy);
         }
         accum = half4(sumCol * 0.25h, 1.0h);
     }

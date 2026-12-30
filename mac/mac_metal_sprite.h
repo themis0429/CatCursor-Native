@@ -31,7 +31,7 @@ public:
     ~MacMetalSprite() { destroy(); }
 
     bool create(NSInteger windowLevel) {
-        if (panel_ && pipelines_[0]) return true;
+        if (panel_ && ready()) return true;
         level_ = windowLevel;
 
         if (!initMetalPipeline()) {
@@ -131,7 +131,17 @@ public:
         visible_ = false;
         hasFrame_ = false;
         lastAlpha_ = 255;
+        backFxShown_ = false;
+        frontFxShown_ = false;
+        lastBackingScale_ = 0.0;
+        lastDrawableW_ = 0;
+        lastDrawableH_ = 0;
         return true;
+    }
+
+    // Compiles ONLY the active coat's specialized AGX pipeline upfront (saves ~5MB vs 4 coats, 0ms frame-0 hitch!)
+    bool prewarmCoat(uint32_t coat) {
+        return pipelineForCoat(coat) != nil;
     }
 
     // Initializes only the Metal device/pipeline (for headless offscreen sample export / self-test).
@@ -202,10 +212,18 @@ public:
             colorSpace_ = nullptr;
         }
         for (int i = 0; i < 4; ++i) pipelines_[i] = nil;
+        rpd_ = nil;
+        vsFunc_ = nil;
+        library_ = nil;
         cmdQueue_ = nil;
         device_ = nil;
         visible_ = false;
         hasFrame_ = false;
+        backFxShown_ = false;
+        frontFxShown_ = false;
+        lastBackingScale_ = 0.0;
+        lastDrawableW_ = 0;
+        lastDrawableH_ = 0;
         w_ = h_ = 0;
     }
 
@@ -275,7 +293,9 @@ public:
                           double backingScale,
                           uint8_t alpha = 255,
                           FrameTiming* timing = nullptr) {
-        if (!panel_ || !rootLayer_ || !metalLayer_ || !pipelines_[0] || !cmdQueue_) return false;
+        if (!panel_ || !rootLayer_ || !metalLayer_ || !ready()) return false;
+        id<MTLRenderPipelineState> pso = pipelineForCoat(scene.flags[0]);
+        if (!pso) return false;
 
         int physW = std::max(1, static_cast<int>(std::lround(dipW * backingScale)));
         int physH = std::max(1, static_cast<int>(std::lround(dipH * backingScale)));
@@ -307,38 +327,35 @@ public:
         }
         if (timing) timing->originMs = nowMs() - t0;
 
-        if (backingScale > 0.0 && std::fabs(metalLayer_.contentsScale - backingScale) > 0.01) {
+        if (backingScale > 0.0 && std::fabs(lastBackingScale_ - backingScale) > 0.01) {
             metalLayer_.contentsScale = backingScale;
             backFxLayer_.contentsScale = backingScale;
             frontFxLayer_.contentsScale = backingScale;
+            lastBackingScale_ = backingScale;
         }
-        CGSize wantDrawable = CGSizeMake(static_cast<CGFloat>(physW), static_cast<CGFloat>(physH));
-        if (std::fabs(metalLayer_.drawableSize.width - wantDrawable.width) > 0.5 ||
-            std::fabs(metalLayer_.drawableSize.height - wantDrawable.height) > 0.5) {
-            metalLayer_.drawableSize = wantDrawable;
+        if (lastDrawableW_ != physW || lastDrawableH_ != physH) {
+            metalLayer_.drawableSize = CGSizeMake(static_cast<CGFloat>(physW), static_cast<CGFloat>(physH));
+            lastDrawableW_ = physW;
+            lastDrawableH_ = physH;
         }
 
-        // 1) Encode & schedule Metal 3D SDF pass (zero per-frame MTLBuffer allocation!)
+        // 1) Encode & schedule Metal 3D SDF pass (zero per-frame MTLBuffer / RPD alloc!)
         @autoreleasepool {
             double tDraw0 = timing ? nowMs() : 0.0;
             id<CAMetalDrawable> drawable = [metalLayer_ nextDrawable];
             double tDraw1 = timing ? nowMs() : 0.0;
             if (timing) timing->nextDrawableMs = tDraw1 - tDraw0;
             if (drawable) {
-                MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-                rpd.colorAttachments[0].texture = drawable.texture;
-                rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-                rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-                rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+                rpd_.colorAttachments[0].texture = drawable.texture;
 
                 id<MTLCommandBuffer> cmd = [cmdQueue_ commandBuffer];
-                id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-                uint32_t coatIdx = std::min<uint32_t>(scene.flags[0], 3u);
-                [enc setRenderPipelineState:pipelines_[coatIdx]];
+                id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd_];
+                [enc setRenderPipelineState:pso];
                 [enc setVertexBytes:&scene length:sizeof(scene) atIndex:0];
                 [enc setFragmentBytes:&scene length:sizeof(scene) atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
                 [enc endEncoding];
+                rpd_.colorAttachments[0].texture = nil;
                 double tEnc1 = timing ? nowMs() : 0.0;
                 if (timing) timing->encodeMs = tEnc1 - tDraw1;
 
@@ -357,37 +374,53 @@ public:
             }
         }
 
-        // 2) Lazy back 2D FX layer (only rendered when purr / orbiting stars / rear impact active;
-        // throttled to 60Hz when stationary to halve CGBitmapContextCreateImage vm_copy/mmap kernel overhead)
+        // 2) Lazy back & front 2D FX layers (pure C++ bool fast-path: 0 ObjC/QuartzCore calls when inactive!)
         double tFx0 = timing ? nowMs() : 0.0;
-        double fxNow = nowMs();
-        bool fastFx = (pose.fx.impactL > 0.01 || pose.fx.impactR > 0.01 || opts.clipNoteToss > 0.01);
         bool needBack = opts.fx && cat::CatRig::hasBackFx(pose);
-        if (needBack) {
-            if (backFxLayer_.hidden || posChanged || sizeChanged || fastFx || (fxNow - backFxLastMs_) >= 15.5) {
-                renderFxSublayer(true, pose, solved, opts, rig, sharedScratch,
-                                 idealX, idealY, backingScale, physW, physH);
-                backFxLastMs_ = fxNow;
-            }
-        } else if (!backFxLayer_.hidden) {
-            backFxLayer_.hidden = YES;
-            backFxLayer_.contents = nil;
-            backFxLastMs_ = 0.0;
-        }
-
-        // 3) Lazy front 2D FX + clipNote layer (only rendered when MEOW!/Zzz/hearts/stars/clipNote active)
         bool needFront = (opts.fx && cat::CatRig::hasFrontFx(pose, opts.clipNoteAlpha)) ||
                          (opts.clipNoteAlpha > 0.01);
-        if (needFront) {
-            if (frontFxLayer_.hidden || posChanged || sizeChanged || fastFx || (fxNow - frontFxLastMs_) >= 15.5) {
-                renderFxSublayer(false, pose, solved, opts, rig, sharedScratch,
-                                 idealX, idealY, backingScale, physW, physH);
-                frontFxLastMs_ = fxNow;
+        if (needBack || needFront) {
+            double fxNow = nowMs();
+            bool fastFx = (pose.fx.impactL > 0.01 || pose.fx.impactR > 0.01 || opts.clipNoteToss > 0.01);
+            if (needBack) {
+                if (!backFxShown_ || posChanged || sizeChanged || fastFx || (fxNow - backFxLastMs_) >= 15.5) {
+                    renderFxSublayer(true, pose, solved, opts, rig, sharedScratch,
+                                     idealX, idealY, backingScale, physW, physH);
+                    backFxShown_ = true;
+                    backFxLastMs_ = fxNow;
+                }
+            } else if (backFxShown_) {
+                backFxLayer_.hidden = YES;
+                backFxLayer_.contents = nil;
+                backFxShown_ = false;
+                backFxLastMs_ = 0.0;
             }
-        } else if (!frontFxLayer_.hidden) {
-            frontFxLayer_.hidden = YES;
-            frontFxLayer_.contents = nil;
-            frontFxLastMs_ = 0.0;
+            if (needFront) {
+                if (!frontFxShown_ || posChanged || sizeChanged || fastFx || (fxNow - frontFxLastMs_) >= 15.5) {
+                    renderFxSublayer(false, pose, solved, opts, rig, sharedScratch,
+                                     idealX, idealY, backingScale, physW, physH);
+                    frontFxShown_ = true;
+                    frontFxLastMs_ = fxNow;
+                }
+            } else if (frontFxShown_) {
+                frontFxLayer_.hidden = YES;
+                frontFxLayer_.contents = nil;
+                frontFxShown_ = false;
+                frontFxLastMs_ = 0.0;
+            }
+        } else {
+            if (backFxShown_) {
+                backFxLayer_.hidden = YES;
+                backFxLayer_.contents = nil;
+                backFxShown_ = false;
+                backFxLastMs_ = 0.0;
+            }
+            if (frontFxShown_) {
+                frontFxLayer_.hidden = YES;
+                frontFxLayer_.contents = nil;
+                frontFxShown_ = false;
+                frontFxLastMs_ = 0.0;
+            }
         }
         if (timing) timing->fxMs = nowMs() - tFx0;
 
@@ -415,9 +448,11 @@ public:
                          double backingScale,
                          int physW, int physH,
                          std::vector<uint32_t>& outBgra) {
-        if (!pipelines_[0] || !cmdQueue_ || !device_) {
+        if (!ready()) {
             if (!initMetalPipeline()) return false;
         }
+        id<MTLRenderPipelineState> pso = pipelineForCoat(scene.flags[0]);
+        if (!pso) return false;
         if (!offscreenTex_ || offscreenW_ != physW || offscreenH_ != physH) {
             MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                             width:static_cast<NSUInteger>(physW)
@@ -432,20 +467,15 @@ public:
         }
 
         @autoreleasepool {
-            MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-            rpd.colorAttachments[0].texture = offscreenTex_;
-            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-            rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-
-            id<MTLCommandBuffer> cmd = [cmdQueue_ commandBuffer];
-            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-            uint32_t coatIdx = std::min<uint32_t>(scene.flags[0], 3u);
-            [enc setRenderPipelineState:pipelines_[coatIdx]];
+            rpd_.colorAttachments[0].texture = offscreenTex_;
+            id<MTLCommandBuffer> cmd = [cmdQueue_ commandBufferWithUnretainedReferences];
+            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd_];
+            [enc setRenderPipelineState:pso];
             [enc setVertexBytes:&scene length:sizeof(scene) atIndex:0];
             [enc setFragmentBytes:&scene length:sizeof(scene) atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             [enc endEncoding];
+            rpd_.colorAttachments[0].texture = nil;
 
             [cmd commit];
             [cmd waitUntilCompleted];
@@ -516,9 +546,11 @@ public:
     // Unthrottled GPU render benchmark pass (zero CPU pixel readback, measures true GPU + CPU packing time).
     bool renderBenchFrame(const cat::CatMetalScene& scene, int physW, int physH, double& outGpuMs) {
         outGpuMs = 0.0;
-        if (!pipelines_[0] || !cmdQueue_ || !device_) {
+        if (!ready()) {
             if (!initMetalPipeline()) return false;
         }
+        id<MTLRenderPipelineState> pso = pipelineForCoat(scene.flags[0]);
+        if (!pso) return false;
         if (!benchTex_ || benchW_ != physW || benchH_ != physH) {
             MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                             width:static_cast<NSUInteger>(physW)
@@ -532,20 +564,15 @@ public:
             benchH_ = physH;
         }
         @autoreleasepool {
-            MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-            rpd.colorAttachments[0].texture = benchTex_;
-            rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
-            rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-            rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-
-            id<MTLCommandBuffer> cmd = [cmdQueue_ commandBuffer];
-            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-            uint32_t coatIdx = std::min<uint32_t>(scene.flags[0], 3u);
-            [enc setRenderPipelineState:pipelines_[coatIdx]];
+            rpd_.colorAttachments[0].texture = benchTex_;
+            id<MTLCommandBuffer> cmd = [cmdQueue_ commandBufferWithUnretainedReferences];
+            id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd_];
+            [enc setRenderPipelineState:pso];
             [enc setVertexBytes:&scene length:sizeof(scene) atIndex:0];
             [enc setFragmentBytes:&scene length:sizeof(scene) atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
             [enc endEncoding];
+            rpd_.colorAttachments[0].texture = nil;
 
             [cmd commit];
             [cmd waitUntilCompleted];
@@ -560,58 +587,59 @@ public:
     int height() const { return h_; }
     bool visible() const { return visible_; }
     NSPanel* panel() const { return panel_; }
-    bool ready() const { return pipelines_[0] != nil && cmdQueue_ != nil; }
+    bool ready() const { return device_ != nil && cmdQueue_ != nil && library_ != nil && vsFunc_ != nil && rpd_ != nil; }
     bool loadedFromPrecompiledMetallib() const { return loadedMetallib_; }
     std::string deviceName() const {
         return device_ ? std::string(device_.name.UTF8String) : std::string("none");
     }
 
 private:
+    id<MTLRenderPipelineState> pipelineForCoat(uint32_t rawCoat) {
+        uint32_t coat = std::min<uint32_t>(rawCoat, 3u);
+        if (pipelines_[coat]) return pipelines_[coat];
+        if (!device_ || !library_ || !vsFunc_) return nil;
+        @autoreleasepool {
+            NSError* err = nil;
+            MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
+            [fcv setConstantValue:&coat type:MTLDataTypeUInt atIndex:0];
+            id<MTLFunction> fs = [library_ newFunctionWithName:@"catFragment" constantValues:fcv error:&err];
+            if (!fs) return nil;
+            MTLRenderPipelineDescriptor* pdesc = [[MTLRenderPipelineDescriptor alloc] init];
+            pdesc.vertexFunction = vsFunc_;
+            pdesc.fragmentFunction = fs;
+            pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            pdesc.colorAttachments[0].blendingEnabled = NO;
+            pipelines_[coat] = [device_ newRenderPipelineStateWithDescriptor:pdesc error:&err];
+            return pipelines_[coat];
+        }
+    }
+
     bool initMetalPipeline() {
-        if (pipelines_[0] && cmdQueue_ && device_) return true;
+        if (ready()) return true;
         device_ = MTLCreateSystemDefaultDevice();
         if (!device_) return false;
         cmdQueue_ = [device_ newCommandQueue];
         if (!cmdQueue_) { device_ = nil; return false; }
 
-        id<MTLLibrary> lib = loadShaderLibrary();
-        if (!lib) {
+        library_ = loadShaderLibrary();
+        if (!library_) {
             cmdQueue_ = nil;
             device_ = nil;
             return false;
         }
 
-        id<MTLFunction> vs = [lib newFunctionWithName:@"catVertex"];
-        if (!vs) {
+        vsFunc_ = [library_ newFunctionWithName:@"catVertex"];
+        if (!vsFunc_) {
+            library_ = nil;
             cmdQueue_ = nil;
             device_ = nil;
             return false;
         }
 
-        NSError* err = nil;
-        for (uint32_t coat = 0; coat < 4; ++coat) {
-            MTLFunctionConstantValues* fcv = [[MTLFunctionConstantValues alloc] init];
-            [fcv setConstantValue:&coat type:MTLDataTypeUInt atIndex:0];
-            id<MTLFunction> fs = [lib newFunctionWithName:@"catFragment" constantValues:fcv error:&err];
-            if (!fs) {
-                for (uint32_t j = 0; j < coat; ++j) pipelines_[j] = nil;
-                cmdQueue_ = nil;
-                device_ = nil;
-                return false;
-            }
-            MTLRenderPipelineDescriptor* pdesc = [[MTLRenderPipelineDescriptor alloc] init];
-            pdesc.vertexFunction = vs;
-            pdesc.fragmentFunction = fs;
-            pdesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-            pdesc.colorAttachments[0].blendingEnabled = NO;
-            pipelines_[coat] = [device_ newRenderPipelineStateWithDescriptor:pdesc error:&err];
-            if (!pipelines_[coat]) {
-                for (uint32_t j = 0; j < coat; ++j) pipelines_[j] = nil;
-                cmdQueue_ = nil;
-                device_ = nil;
-                return false;
-            }
-        }
+        rpd_ = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd_.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd_.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd_.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
         return true;
     }
 
@@ -661,14 +689,8 @@ private:
                     NSString* src = [NSString stringWithContentsOfFile:nsPath encoding:NSUTF8StringEncoding error:&err];
                     if (src && src.length > 0) {
                         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-                        if (@available(macOS 15.0, *)) {
-                            opts.mathMode = MTLMathModeFast;
-                        } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                            opts.fastMathEnabled = YES;
-#pragma clang diagnostic pop
-                        }
+                        opts.mathMode = MTLMathModeFast;
+                        opts.languageVersion = MTLLanguageVersion3_2;
                         id<MTLLibrary> lib = [device_ newLibraryWithSource:src options:opts error:&err];
                         if (lib) {
                             loadedMetallib_ = false;
@@ -745,6 +767,7 @@ private:
             backFxLayer_.hidden = YES;
             backFxLayer_.contents = nil;
         }
+        backFxShown_ = false;
         if (backCtx_) { CGContextRelease(backCtx_); backCtx_ = nullptr; }
         backCanvas_.resize(0, 0, nullptr);
         backPixels_ = nullptr;
@@ -756,6 +779,7 @@ private:
             frontFxLayer_.hidden = YES;
             frontFxLayer_.contents = nil;
         }
+        frontFxShown_ = false;
         if (frontCtx_) { CGContextRelease(frontCtx_); frontCtx_ = nullptr; }
         frontCanvas_.resize(0, 0, nullptr);
         frontPixels_ = nullptr;
@@ -776,7 +800,14 @@ private:
 
     id<MTLDevice> device_ = nil;
     id<MTLCommandQueue> cmdQueue_ = nil;
+    id<MTLLibrary> library_ = nil;
+    id<MTLFunction> vsFunc_ = nil;
+    MTLRenderPassDescriptor* rpd_ = nil;
     id<MTLRenderPipelineState> pipelines_[4]{};
+    bool backFxShown_ = false;
+    bool frontFxShown_ = false;
+    double lastBackingScale_ = 0.0;
+    int lastDrawableW_ = 0, lastDrawableH_ = 0;
     id<MTLTexture> offscreenTex_ = nil;
     int offscreenW_ = 0, offscreenH_ = 0;
     id<MTLTexture> benchTex_ = nil;

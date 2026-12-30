@@ -119,12 +119,7 @@ static NSMenuItem* makeItem(NSString* title, NSInteger tag, id target, BOOL chec
 }
 
 static NSMenuItem* makeSectionHeader(NSString* title) {
-    if (@available(macOS 14.0, *)) {
-        return [NSMenuItem sectionHeaderWithTitle:title];
-    }
-    NSMenuItem* it = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
-    it.enabled = NO;
-    return it;
+    return [NSMenuItem sectionHeaderWithTitle:title];
 }
 
 static NSMenuItem* makeSubmenu(NSString* title, NSArray<NSMenuItem*>* children) {

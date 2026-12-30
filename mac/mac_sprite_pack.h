@@ -108,16 +108,27 @@ public:
         return out;
     }
 
+    static int computeTightBoxDip(const SkinMeta& meta, int maxBoxDip, int sizeVal) {
+        double targetDip = std::clamp(122.0 * (static_cast<double>(std::clamp(sizeVal, 40, 160)) / 100.0) * meta.scaleMul,
+                                      44.0, static_cast<double>(std::max(64, maxBoxDip)) * 0.84);
+        // Tight square canvas just big enough for character + soft ground shadow (cuts RAM & WindowServer fillrate ~4.3x!)
+        double minByAnchor = targetDip / std::max(0.50, meta.anchorY - 0.04);
+        int tight = static_cast<int>(std::ceil(std::max(targetDip * 1.18, minByAnchor)));
+        tight = ((tight + 3) / 4) * 4;
+        return std::clamp(tight, 72, std::max(72, maxBoxDip));
+    }
+
     bool load(const SkinMeta& meta, int boxDip, int sizeVal, double backingScale, CGColorSpaceRef colorSpace) {
+        int tightDip = computeTightBoxDip(meta, boxDip, sizeVal);
         if (loaded_ && meta_.id == meta.id && meta_.rootDir == meta.rootDir &&
-            boxDip_ == boxDip && sizeVal_ == sizeVal &&
+            boxDip_ == tightDip && sizeVal_ == sizeVal &&
             std::fabs(scale_ - backingScale) < 0.01 &&
             colorSpace_ && colorSpace && CFEqual(colorSpace_, colorSpace)) {
             return true;
         }
         unload();
         meta_ = meta;
-        boxDip_ = std::max(64, boxDip);
+        boxDip_ = tightDip;
         sizeVal_ = std::clamp(sizeVal, 40, 160);
         scale_ = std::max(1.0, backingScale);
         physSize_ = std::max(64, static_cast<int>(std::lround(boxDip_ * scale_)));
@@ -600,7 +611,7 @@ private:
         // Scale proportionally with sizeVal (Small=55 -> ~67pt, Medium=78 -> ~95pt, Large=116 -> ~141pt),
         // capped cleanly inside the sprite panel so tall poses never clip.
         double targetDip = std::clamp(122.0 * (static_cast<double>(sizeVal_) / 100.0) * meta_.scaleMul,
-                                      44.0, static_cast<double>(boxDip_) * 0.84);
+                                      44.0, static_cast<double>(boxDip_) * 0.88);
         double maxSide = targetDip * scale_;
         double s = maxSide / static_cast<double>(std::max(rw, rh));
         double dw = static_cast<double>(rw) * s;

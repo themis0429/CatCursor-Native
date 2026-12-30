@@ -262,31 +262,30 @@ private:
             addText([NSCursor IBeamCursor]);
             addText([NSCursor IBeamCursorForVerticalLayout]);
 
-            addResize([NSCursor resizeLeftRightCursor], 2);
-            addResize([NSCursor resizeLeftCursor], 2);
-            addResize([NSCursor resizeRightCursor], 2);
-            addResize([NSCursor resizeUpDownCursor], 3);
-            addResize([NSCursor resizeUpCursor], 3);
-            addResize([NSCursor resizeDownCursor], 3);
+            // Pure macOS 27+ modern resize cursors (zero API_TO_BE_DEPRECATED legacy resize*Cursor calls!)
+            addResize([NSCursor columnResizeCursor], 2);
+            addResize([NSCursor columnResizeCursorInDirections:NSHorizontalDirectionsLeft], 2);
+            addResize([NSCursor columnResizeCursorInDirections:NSHorizontalDirectionsRight], 2);
+            addResize([NSCursor rowResizeCursor], 3);
+            addResize([NSCursor rowResizeCursorInDirections:NSVerticalDirectionsUp], 3);
+            addResize([NSCursor rowResizeCursorInDirections:NSVerticalDirectionsDown], 3);
 
-            if (@available(macOS 15.0, *)) {
-                addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopLeft
-                                                     inDirections:NSCursorFrameResizeDirectionsAll], 0);
-                addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomRight
-                                                     inDirections:NSCursorFrameResizeDirectionsAll], 0);
-                addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopRight
-                                                     inDirections:NSCursorFrameResizeDirectionsAll], 1);
-                addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomLeft
-                                                     inDirections:NSCursorFrameResizeDirectionsAll], 1);
-                addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionLeft
-                                                     inDirections:NSCursorFrameResizeDirectionsAll], 2);
-                addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionRight
-                                                     inDirections:NSCursorFrameResizeDirectionsAll], 2);
-                addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTop
-                                                     inDirections:NSCursorFrameResizeDirectionsAll], 3);
-                addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottom
-                                                     inDirections:NSCursorFrameResizeDirectionsAll], 3);
-            }
+            addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopLeft
+                                                 inDirections:NSCursorFrameResizeDirectionsAll], 0);
+            addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomRight
+                                                 inDirections:NSCursorFrameResizeDirectionsAll], 0);
+            addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTopRight
+                                                 inDirections:NSCursorFrameResizeDirectionsAll], 1);
+            addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottomLeft
+                                                 inDirections:NSCursorFrameResizeDirectionsAll], 1);
+            addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionLeft
+                                                 inDirections:NSCursorFrameResizeDirectionsAll], 2);
+            addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionRight
+                                                 inDirections:NSCursorFrameResizeDirectionsAll], 2);
+            addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionTop
+                                                 inDirections:NSCursorFrameResizeDirectionsAll], 3);
+            addResize([NSCursor frameResizeCursorFromPosition:NSCursorFrameResizePositionBottom
+                                                 inDirections:NSCursorFrameResizeDirectionsAll], 3);
         }
     }
 
