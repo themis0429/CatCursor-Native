@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
 
@@ -34,6 +35,10 @@ struct SkinMeta {
     double scaleMul = 1.0;
     double anchorY = 0.90;    // foot baseline ratio inside sprite box (0..1)
     bool shadow = true;
+    bool isCodexPet = false;  // standard Codex Pet v1 (8x9) / v2 (8x11 + 16-dir look) atlas
+    int codexVersion = 1;
+    std::string codexSheetPath;
+    uint64_t sourceMtime = 0; // combined manifest+sheet mtime for zero-restart hot-reload
     std::unordered_map<std::string, SkinClipSpec> clips;
 
     std::string displayName(bool en) const {
@@ -60,9 +65,21 @@ public:
         return getPortableDir() + "/skins";
     }
 
+    static std::string codexPetsDir() {
+        @autoreleasepool {
+            NSString* home = NSHomeDirectory();
+            if (home && home.length > 0) {
+                return std::string(home.UTF8String) + "/.codex/pets";
+            }
+        }
+        return "";
+    }
+
     static std::vector<std::string> skinSearchDirs() {
         std::vector<std::string> dirs;
         dirs.push_back(userSkinsDir());
+        std::string codexDir = codexPetsDir();
+        if (!codexDir.empty()) dirs.push_back(codexDir);
         dirs.push_back(getPortableDir() + "/skins");
         @autoreleasepool {
             NSString* resPath = [[NSBundle mainBundle] resourcePath];
@@ -121,6 +138,7 @@ public:
     bool load(const SkinMeta& meta, int boxDip, int sizeVal, double backingScale, CGColorSpaceRef colorSpace) {
         int tightDip = computeTightBoxDip(meta, boxDip, sizeVal);
         if (loaded_ && meta_.id == meta.id && meta_.rootDir == meta.rootDir &&
+            meta_.sourceMtime == meta.sourceMtime &&
             boxDip_ == tightDip && sizeVal_ == sizeVal &&
             std::fabs(scale_ - backingScale) < 0.01 &&
             colorSpace_ && colorSpace && CFEqual(colorSpace_, colorSpace)) {
@@ -134,11 +152,18 @@ public:
         physSize_ = std::max(64, static_cast<int>(std::lround(boxDip_ * scale_)));
         colorSpace_ = colorSpace ? CGColorSpaceRetain(colorSpace) : CGColorSpaceCreateDeviceRGB();
 
-        for (const auto& kv : meta_.clips) {
-            ClipData cd;
-            cd.spec = kv.second;
-            if (loadClipFrames(meta_.rootDir, kv.second, cd)) {
-                clips_[kv.first] = std::move(cd);
+        if (meta_.isCodexPet) {
+            if (!loadCodexPetAtlas()) {
+                unload();
+                return false;
+            }
+        } else {
+            for (const auto& kv : meta_.clips) {
+                ClipData cd;
+                cd.spec = kv.second;
+                if (loadClipFrames(meta_.rootDir, kv.second, cd)) {
+                    clips_[kv.first] = std::move(cd);
+                }
             }
         }
         if (clips_.empty()) {
@@ -154,6 +179,8 @@ public:
         altToggle_ = 0;
         idleAltTimer_ = 0.0;
         idleAltActive_ = false;
+        smoothLookDeg_ = 180.0;
+        hasLookDeg_ = false;
         return true;
     }
 
@@ -165,6 +192,10 @@ public:
             }
         }
         clips_.clear();
+        for (CGImageRef img : look16_) {
+            if (img) CGImageRelease(img);
+        }
+        look16_.clear();
         if (colorSpace_) {
             CGColorSpaceRelease(colorSpace_);
             colorSpace_ = nullptr;
@@ -175,9 +206,11 @@ public:
         sizeVal_ = 78;
         physSize_ = 0;
         scale_ = 1.0;
+        hasLookDeg_ = false;
     }
 
     bool isLoaded() const { return loaded_ && !clips_.empty(); }
+    bool hasLook16() const { return look16_.size() == 16; }
     const SkinMeta& meta() const { return meta_; }
     int boxDip() const { return boxDip_; }
     int physSize() const { return physSize_; }
@@ -197,10 +230,14 @@ public:
     }
 
     // Advances animation clock & selects the exact pre-decoded CGImageRef for this 120Hz tick.
+    // For Codex Pet v2 packs (11-row atlas), smoothly tracks the cursor across 16 compass angles while idle.
     CGImageRef stepAndGetFrame(const cat::CatController::FrameOut& p,
                                double dt, double nowMs,
                                bool isDragging,
-                               double& outOffsetDipY) {
+                               double& outOffsetDipY,
+                               double lookDx = 0.0,
+                               double lookDy = 0.0,
+                               bool cursorRecent = false) {
         outOffsetDipY = 0.0;
         if (!loaded_ || clips_.empty()) return nullptr;
 
@@ -232,9 +269,24 @@ public:
         bool isSitAnim   = (std::strcmp(st, "sit") == 0 || std::strcmp(st, "loading") == 0);
         bool isRunAnim   = (std::strcmp(st, "run") == 0);
         bool isWalkAnim  = (std::strcmp(st, "walk") == 0);
+        bool isPlainIdle = false;
+        double speedMul = 1.0;
+
+        auto pickDirRun = [&]() -> std::string {
+            if (facingRight_ && hasClip("run_right")) return "run_right";
+            if (!facingRight_ && hasClip("run_left")) return "run_left";
+            if (hasClip("run_right")) return "run_right";
+            if (hasClip("run_left")) return "run_left";
+            return "";
+        };
 
         if (isDragAnim) {
-            want = pickFallback("drag", "run", "walk");
+            if (hasClip("drag")) want = "drag";
+            else if (meta_.isCodexPet && hasClip("click_alt")) want = "click_alt";
+            else {
+                std::string dr = pickDirRun();
+                want = !dr.empty() ? dr : pickFallback("run", "walk", "idle");
+            }
         } else if (isClickAnim) {
             bool useAlt = ((clickCounter_ & 1) != 0) && hasClip("click_alt");
             want = useAlt ? "click_alt" : pickFallback("click", "fun", "idle");
@@ -243,12 +295,24 @@ public:
                 wasRunning_ = true;
                 ++runCounter_;
             }
-            bool useAlt = ((runCounter_ & 1) != 0) && hasClip("run_alt");
-            want = useAlt ? "run_alt" : pickFallback("run", "walk", "idle");
+            std::string dr = pickDirRun();
+            if (!dr.empty()) {
+                want = dr;
+                speedMul = 1.08;
+            } else {
+                bool useAlt = ((runCounter_ & 1) != 0) && hasClip("run_alt");
+                want = useAlt ? "run_alt" : pickFallback("run", "walk", "idle");
+            }
         } else {
             wasRunning_ = false;
             if (isWalkAnim) {
-                want = pickFallback("walk", "run", "idle");
+                std::string dr = pickDirRun();
+                if (!dr.empty()) {
+                    want = dr;
+                    speedMul = 0.78;
+                } else {
+                    want = pickFallback("walk", "run", "idle");
+                }
             } else if (isFunAnim) {
                 want = pickFallback("fun", "click", "idle");
             } else if (isSleepAnim) {
@@ -256,8 +320,14 @@ public:
             } else if (isSitAnim) {
                 want = pickFallback("sit", "sleep", "idle");
             } else {
-                // Idle: occasionally cycle to idle_alt (e.g. Shin-chan hugging Shiro!)
-                if (hasClip("idle_alt")) {
+                // Codex Pet v2: when cursor moved recently while idle, smoothly watch cursor across 16 angles!
+                if (look16_.size() == 16 && cursorRecent) {
+                    double dist = std::hypot(lookDx, lookDy);
+                    if (dist > 14.0 && dist < 960.0) {
+                        isPlainIdle = true;
+                    }
+                }
+                if (!isPlainIdle && hasClip("idle_alt")) {
                     idleAltTimer_ += dt;
                     double span = idleAltActive_ ? 3.2 : 5.5;
                     if (idleAltTimer_ >= span) {
@@ -269,6 +339,24 @@ public:
                     want = pickFallback("idle");
                 }
             }
+        }
+
+        // 16-direction cursor-looking overlay for Codex Pet v2 (rows 9 & 10: 0°=Up, 90°=Right, 180°=Down, 270°=Left)
+        if (isPlainIdle && look16_.size() == 16) {
+            double targetDeg = std::atan2(lookDx, -lookDy) * (180.0 / 3.14159265358979323846);
+            if (targetDeg < 0.0) targetDeg += 360.0;
+            if (!hasLookDeg_) {
+                smoothLookDeg_ = targetDeg;
+                hasLookDeg_ = true;
+            } else {
+                double diff = std::fmod(targetDeg - smoothLookDeg_ + 540.0, 360.0) - 180.0;
+                double alpha = 1.0 - std::exp(-std::clamp(dt, 0.0, 0.05) / 0.042);
+                smoothLookDeg_ = std::fmod(smoothLookDeg_ + diff * alpha + 360.0, 360.0);
+            }
+            int dirIdx = static_cast<int>(std::lround(smoothLookDeg_ / 22.5)) & 15;
+            if (look16_[dirIdx]) return look16_[dirIdx];
+        } else {
+            hasLookDeg_ = false;
         }
 
         if (want != activeClip_) {
@@ -284,7 +372,7 @@ public:
         ClipData& cd = it->second;
 
         // Advance frame using per-frame duration (respects GIF delays & clip fps)
-        clipTime_ += std::clamp(dt, 0.0, 0.05);
+        clipTime_ += std::clamp(dt, 0.0, 0.05) * speedMul;
         double fdur = std::max(0.02, cd.frames[frameIdx_].durationSec);
         while (clipTime_ >= fdur) {
             clipTime_ -= fdur;
@@ -322,6 +410,11 @@ public:
         return it->second.frames[0].img;
     }
 
+    CGImageRef previewLookFrame(int dirIdx) const {
+        if (look16_.size() != 16) return nullptr;
+        return look16_[dirIdx & 15];
+    }
+
 private:
     struct Frame {
         CGImageRef img = nullptr;
@@ -346,6 +439,13 @@ private:
         if (!c.empty() && hasClip(c)) return c;
         if (hasClip("idle")) return "idle";
         return clips_.empty() ? std::string() : clips_.begin()->first;
+    }
+
+    static uint64_t fileMtimeKey(const std::string& path) {
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0) return 0;
+        return static_cast<uint64_t>(st.st_mtimespec.tv_sec) * 1000000000ULL +
+               static_cast<uint64_t>(st.st_mtimespec.tv_nsec);
     }
 
     static bool isImageFile(NSString* name) {
@@ -402,7 +502,60 @@ private:
                         out.clips[key.UTF8String] = sp;
                     }
                 }
+                out.sourceMtime = fileMtimeKey(manifestPath.UTF8String);
                 return !out.clips.empty();
+            }
+
+            // Native Codex Pet v1/v2 support (pet.json + 8x9 or 8x11 transparent spritesheet.webp/.png)
+            NSString* petJsonPath = [nsDir stringByAppendingPathComponent:@"pet.json"];
+            if ([fm fileExistsAtPath:petJsonPath]) {
+                NSData* data = [NSData dataWithContentsOfFile:petJsonPath];
+                if (!data) return false;
+                id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if (![obj isKindOfClass:[NSDictionary class]]) return false;
+                NSDictionary* dict = (NSDictionary*)obj;
+                if ([dict[@"id"] isKindOfClass:[NSString class]] && [dict[@"id"] length] > 0) {
+                    out.id = [dict[@"id"] UTF8String];
+                }
+                if ([dict[@"displayName"] isKindOfClass:[NSString class]] && [dict[@"displayName"] length] > 0) {
+                    out.nameZh = [dict[@"displayName"] UTF8String];
+                    out.nameEn = out.nameZh;
+                }
+                if ([dict[@"nameZh"] isKindOfClass:[NSString class]] && [dict[@"nameZh"] length] > 0) {
+                    out.nameZh = [dict[@"nameZh"] UTF8String];
+                }
+                if ([dict[@"nameEn"] isKindOfClass:[NSString class]] && [dict[@"nameEn"] length] > 0) {
+                    out.nameEn = [dict[@"nameEn"] UTF8String];
+                }
+                out.scaleMul = 1.04;
+                out.anchorY = 0.89;
+                out.shadow = true;
+                if ([dict[@"scaleMul"] isKindOfClass:[NSNumber class]]) {
+                    out.scaleMul = std::clamp([dict[@"scaleMul"] doubleValue], 0.4, 2.2);
+                }
+                if ([dict[@"anchorY"] isKindOfClass:[NSNumber class]]) {
+                    out.anchorY = std::clamp([dict[@"anchorY"] doubleValue], 0.4, 0.98);
+                }
+                if ([dict[@"shadow"] isKindOfClass:[NSNumber class]]) {
+                    out.shadow = [dict[@"shadow"] boolValue] ? true : false;
+                }
+                if ([dict[@"spriteVersionNumber"] isKindOfClass:[NSNumber class]]) {
+                    out.codexVersion = std::clamp([dict[@"spriteVersionNumber"] intValue], 1, 2);
+                }
+                NSString* relSheet = [dict[@"spritesheetPath"] isKindOfClass:[NSString class]]
+                                         ? dict[@"spritesheetPath"] : @"spritesheet.webp";
+                NSString* sheetFull = [nsDir stringByAppendingPathComponent:relSheet];
+                if (![fm fileExistsAtPath:sheetFull]) {
+                    NSString* altWebp = [nsDir stringByAppendingPathComponent:@"spritesheet.webp"];
+                    NSString* altPng  = [nsDir stringByAppendingPathComponent:@"spritesheet.png"];
+                    if ([fm fileExistsAtPath:altWebp]) sheetFull = altWebp;
+                    else if ([fm fileExistsAtPath:altPng]) sheetFull = altPng;
+                    else return false;
+                }
+                out.isCodexPet = true;
+                out.codexSheetPath = sheetFull.UTF8String;
+                out.sourceMtime = fileMtimeKey(petJsonPath.UTF8String) ^ (fileMtimeKey(out.codexSheetPath) * 1315423911ULL);
+                return true;
             }
 
             // Auto-discovery fallback: drop any folder with PNGs/GIFs (or idle/walk/run/sleep/click subfolders)
@@ -438,6 +591,198 @@ private:
                 out.clips["idle"] = sp;
             }
             return !out.clips.empty();
+        }
+    }
+
+    // Slices a standard Codex Pet v1 (8x9) or v2 (8x11 + 16-dir look) spritesheet in ONE decode pass,
+    // computing a unified alpha crop box so feet stay rock-steady across every state transition.
+    bool loadCodexPetAtlas() {
+        @autoreleasepool {
+            if (meta_.codexSheetPath.empty()) return false;
+            NSString* nsPath = [NSString stringWithUTF8String:meta_.codexSheetPath.c_str()];
+            if (!nsPath) return false;
+            NSURL* url = [NSURL fileURLWithPath:nsPath];
+            CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+            if (!src) return false;
+            CGImageRef sheet = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+            CFRelease(src);
+            if (!sheet) return false;
+
+            size_t imgW = CGImageGetWidth(sheet);
+            size_t imgH = CGImageGetHeight(sheet);
+            if (imgW < 64 || imgH < 64 || imgW > 8192 || imgH > 8192) {
+                CGImageRelease(sheet);
+                return false;
+            }
+
+            constexpr int kCols = 8;
+            int rows = (meta_.codexVersion >= 2 || static_cast<double>(imgH) > static_cast<double>(imgW) * 1.35) ? 11 : 9;
+            int cellW = static_cast<int>(imgW) / kCols;
+            int cellH = static_cast<int>(imgH) / rows;
+            if (cellW < 16 || cellH < 16) {
+                CGImageRelease(sheet);
+                return false;
+            }
+
+            // Decode entire spritesheet ONCE to scan non-empty cells & unified character bounding box
+            CGColorSpaceRef scanCs = CGColorSpaceCreateDeviceRGB();
+            CGBitmapInfo scanBi = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                                  static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst);
+            CGContextRef scanCtx = CGBitmapContextCreate(nullptr, imgW, imgH, 8, imgW * 4, scanCs, scanBi);
+            CGColorSpaceRelease(scanCs);
+            if (!scanCtx) {
+                CGImageRelease(sheet);
+                return false;
+            }
+            auto* px = static_cast<uint32_t*>(CGBitmapContextGetData(scanCtx));
+            if (!px) {
+                CGContextRelease(scanCtx);
+                CGImageRelease(sheet);
+                return false;
+            }
+            std::memset(px, 0, imgW * imgH * 4);
+            CGContextDrawImage(scanCtx, CGRectMake(0, 0, imgW, imgH), sheet);
+
+            struct CellInfo {
+                bool used = false;
+                int minX = 0, minY = 0, maxX = -1, maxY = -1;
+            };
+            std::vector<CellInfo> cells(static_cast<size_t>(rows * kCols));
+            int uMinX = cellW, uMinY = cellH, uMaxX = -1, uMaxY = -1;
+
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < kCols; ++c) {
+                    int ox = c * cellW;
+                    int oy = r * cellH;
+                    int cMinX = cellW, cMinY = cellH, cMaxX = -1, cMaxY = -1;
+                    int visible = 0;
+                    for (int y = 0; y < cellH; ++y) {
+                        const uint32_t* rowPtr = px + static_cast<size_t>(oy + y) * imgW + ox;
+                        for (int x = 0; x < cellW; ++x) {
+                            if (((rowPtr[x] >> 24) & 0xFFu) > 16u) {
+                                ++visible;
+                                if (x < cMinX) cMinX = x;
+                                if (x > cMaxX) cMaxX = x;
+                                if (y < cMinY) cMinY = y;
+                                if (y > cMaxY) cMaxY = y;
+                            }
+                        }
+                    }
+                    CellInfo& ci = cells[static_cast<size_t>(r * kCols + c)];
+                    if (visible > 32 && cMaxX >= cMinX && cMaxY >= cMinY) {
+                        ci.used = true;
+                        ci.minX = cMinX; ci.minY = cMinY; ci.maxX = cMaxX; ci.maxY = cMaxY;
+                        // Compute unified crop box from primary standing/running rows (0..4, 6..8) so floor-slump
+                        // row 5 doesn't push down or distort normal standing scale unnecessarily, then expand gently
+                        if (r != 5 && r < 9) {
+                            uMinX = std::min(uMinX, cMinX);
+                            uMinY = std::min(uMinY, cMinY);
+                            uMaxX = std::max(uMaxX, cMaxX);
+                            uMaxY = std::max(uMaxY, cMaxY);
+                        }
+                    }
+                }
+            }
+            // Also ensure floor-slump / look16 pixels never clip outside the unified crop box
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < kCols; ++c) {
+                    const CellInfo& ci = cells[static_cast<size_t>(r * kCols + c)];
+                    if (ci.used) {
+                        uMinX = std::min(uMinX, ci.minX);
+                        uMinY = std::min(uMinY, ci.minY);
+                        uMaxX = std::max(uMaxX, ci.maxX);
+                        uMaxY = std::max(uMaxY, ci.maxY);
+                    }
+                }
+            }
+            CGContextRelease(scanCtx);
+
+            if (uMaxX < uMinX || uMaxY < uMinY) {
+                CGImageRelease(sheet);
+                return false;
+            }
+            int cropX = std::max(0, uMinX - 2);
+            int cropY = std::max(0, uMinY - 2);
+            int cropW = std::min(cellW - cropX, (uMaxX - uMinX + 1) + 4);
+            int cropH = std::min(cellH - cropY, (uMaxY - uMinY + 1) + 4);
+
+            auto bakeCell = [&](int r, int c) -> CGImageRef {
+                if (r < 0 || r >= rows || c < 0 || c >= kCols) return nullptr;
+                if (!cells[static_cast<size_t>(r * kCols + c)].used) return nullptr;
+                CGRect rect = CGRectMake(c * cellW + cropX, r * cellH + cropY, cropW, cropH);
+                CGImageRef sub = CGImageCreateWithImageInRect(sheet, rect);
+                if (!sub) return nullptr;
+                CGImageRef baked = bakeFrameImage(sub);
+                CGImageRelease(sub);
+                return baked;
+            };
+
+            auto buildRowClip = [&](const char* clipName, int rowIdx, int maxCols, double fps,
+                                    bool faceRight, bool allowFlip, bool holdTailRest) {
+                if (rowIdx >= rows) return;
+                ClipData cd;
+                cd.spec.fps = fps;
+                cd.spec.faceRight = faceRight;
+                cd.spec.flip = allowFlip;
+                cd.spec.hop = false;
+                double dur = 1.0 / std::clamp(fps, 1.0, 60.0);
+                int limit = std::min(kCols, maxCols);
+                for (int c = 0; c < limit; ++c) {
+                    CGImageRef baked = bakeCell(rowIdx, c);
+                    if (baked) cd.frames.push_back({baked, nullptr, dur});
+                }
+                if (holdTailRest && cd.frames.size() >= 6) {
+                    // Hold resting/slump frames slightly longer so sleep feels calm rather than frantic
+                    size_t n = cd.frames.size();
+                    cd.frames[n - 3].durationSec = dur * 2.2;
+                    cd.frames[n - 2].durationSec = dur * 2.8;
+                    cd.frames[n - 1].durationSec = dur * 3.0;
+                }
+                if (!cd.frames.empty()) {
+                    clips_[clipName] = std::move(cd);
+                }
+            };
+
+            // Standard Codex Pet v1/v2 row map:
+            // Row 0: idle (cols 0..5 = animated breathing/blink loop; col 6 = neutral in v2)
+            buildRowClip("idle",      0, 6, 7.0,  true,  false, false);
+            if (!hasClip("idle")) buildRowClip("idle", 0, 8, 7.0, true, false, false);
+            // Row 1 & Row 2: native 8-frame running-right & running-left (no mirror needed!)
+            buildRowClip("run_right", 1, 8, 12.0, true,  false, false);
+            buildRowClip("run_left",  2, 8, 12.0, false, false, false);
+            if (hasClip("run_right") && !hasClip("run_left")) {
+                clips_["run_right"].spec.flip = true;
+            }
+            // Row 3: waving (click), Row 4: jumping (click_alt & drag), Row 5: failed/slump (sleep)
+            buildRowClip("click",     3, 8, 9.0,  true,  false, false);
+            buildRowClip("click_alt", 4, 8, 10.0, true,  false, false);
+            buildRowClip("sleep",     5, 8, 5.5,  true,  false, true);
+            // Row 6: waiting (idle_alt), Row 7: running/working (fun), Row 8: review/thinking (sit/loading)
+            buildRowClip("idle_alt",  6, 8, 7.0,  true,  false, false);
+            buildRowClip("fun",       7, 8, 9.5,  true,  false, false);
+            buildRowClip("sit",       8, 8, 6.5,  true,  false, false);
+
+            // Rows 9 & 10 (Codex Pet v2): 16 clockwise compass look directions (0°=Up .. 337.5°)
+            if (rows >= 11) {
+                std::vector<CGImageRef> dirs;
+                dirs.reserve(16);
+                bool allOk = true;
+                for (int i = 0; i < 16; ++i) {
+                    int r = (i < 8) ? 9 : 10;
+                    int c = i & 7;
+                    CGImageRef baked = bakeCell(r, c);
+                    if (!baked) { allOk = false; break; }
+                    dirs.push_back(baked);
+                }
+                if (allOk && dirs.size() == 16) {
+                    look16_ = std::move(dirs);
+                } else {
+                    for (CGImageRef img : dirs) if (img) CGImageRelease(img);
+                }
+            }
+
+            CGImageRelease(sheet);
+            return !clips_.empty();
         }
     }
 
@@ -665,6 +1010,7 @@ private:
 
     SkinMeta meta_{};
     std::unordered_map<std::string, ClipData> clips_;
+    std::vector<CGImageRef> look16_;
     CGColorSpaceRef colorSpace_ = nullptr;
     bool loaded_ = false;
     int boxDip_ = 0;
@@ -684,6 +1030,8 @@ private:
     double idleAltTimer_ = 0.0;
     bool idleAltActive_ = false;
     double hopPhase_ = 0.0;
+    double smoothLookDeg_ = 180.0;
+    bool hasLookDeg_ = false;
 };
 
 } // namespace catmac

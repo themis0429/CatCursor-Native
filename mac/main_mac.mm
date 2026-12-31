@@ -21,10 +21,12 @@
 #include "mac_system.h"
 #include "mac_menu.h"
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -178,6 +180,8 @@ struct MacApp {
     std::vector<catmac::GlbModelMeta> availableModels;
     std::string activeModelId;
     catmac::MacGlbEngine glbEngine;
+    std::vector<dispatch_source_t> assetWatchers;
+    bool assetReloadQueued = false;
 
     // Input plumbing
     MouseRing mouseRing;
@@ -889,6 +893,86 @@ struct MacApp {
             double now = catmac::nowMs();
             renderFrame(now);
             armNextTimer(now);
+        }
+    }
+
+    void startAssetHotWatchers() {
+        if (selfTest) return;
+        stopAssetHotWatchers();
+        @autoreleasepool {
+            NSFileManager* fm = [NSFileManager defaultManager];
+            std::vector<std::string> watchDirs = {
+                catmac::MacSpritePack::userSkinsDir(),
+                catmac::MacGlbEngine::userModelsDir(),
+                catmac::MacSpritePack::codexPetsDir()
+            };
+            for (size_t i = 0; i < watchDirs.size(); ++i) {
+                const std::string& dir = watchDirs[i];
+                if (dir.empty()) continue;
+                NSString* nsDir = [NSString stringWithUTF8String:dir.c_str()];
+                if (!nsDir) continue;
+                // Ensure CatCursor's own skins/ and models/ folders exist so VNODE hot-watch works immediately
+                if (i < 2) {
+                    [fm createDirectoryAtPath:nsDir withIntermediateDirectories:YES attributes:nil error:nil];
+                }
+                BOOL isDir = NO;
+                if (![fm fileExistsAtPath:nsDir isDirectory:&isDir] || !isDir) continue;
+                int fd = open(dir.c_str(), O_EVTONLY);
+                if (fd < 0) continue;
+                dispatch_source_t src = dispatch_source_create(
+                    DISPATCH_SOURCE_TYPE_VNODE, static_cast<uintptr_t>(fd),
+                    DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_EXTEND,
+                    dispatch_get_main_queue());
+                if (!src) { close(fd); continue; }
+                MacApp* appPtr = this;
+                dispatch_source_set_event_handler(src, ^{
+                    if (!appPtr || appPtr->closing) return;
+                    if (appPtr->assetReloadQueued) return;
+                    appPtr->assetReloadQueued = true;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250LL * NSEC_PER_MSEC),
+                                   dispatch_get_main_queue(), ^{
+                        if (!appPtr || appPtr->closing) return;
+                        appPtr->assetReloadQueued = false;
+                        appPtr->hotReloadAssets();
+                    });
+                });
+                dispatch_source_set_cancel_handler(src, ^{ close(fd); });
+                dispatch_resume(src);
+                assetWatchers.push_back(src);
+            }
+        }
+    }
+
+    void stopAssetHotWatchers() {
+        for (dispatch_source_t src : assetWatchers) {
+            if (src) dispatch_source_cancel(src);
+        }
+        assetWatchers.clear();
+        assetReloadQueued = false;
+    }
+
+    void hotReloadAssets() {
+        refreshAvailableSkins();
+        refreshAvailableModels();
+        if (!activeSkinId.empty()) {
+            const catmac::SkinMeta* m = findSkinMeta(activeSkinId);
+            if (!m) {
+                selectBuiltInCoat(coat);
+            } else if (!spritePack.isLoaded() || spritePack.meta().sourceMtime != m->sourceMtime ||
+                       spritePack.meta().rootDir != m->rootDir) {
+                if (ensureActiveSkinLoaded() && !suspended && !closing) {
+                    renderFrame(catmac::nowMs());
+                }
+            }
+        } else if (!activeModelId.empty()) {
+            const catmac::GlbModelMeta* mm = findModelMeta(activeModelId);
+            if (!mm) {
+                selectBuiltInCoat(coat);
+            } else if (!glbEngine.isLoaded() || glbEngine.meta().filePath != mm->filePath) {
+                if (ensureActiveModelLoaded() && !suspended && !closing) {
+                    renderFrame(catmac::nowMs());
+                }
+            }
         }
     }
 
@@ -1881,7 +1965,11 @@ struct MacApp {
         } else if (usingSkin()) {
             double hopOffY = 0.0;
             bool isDragPose = dragging || fileDragging || resizeDragging;
-            CGImageRef skinImg = spritePack.stepAndGetFrame(p, dt, now, isDragPose, hopOffY);
+            double lookDx = p.hotX - p.x;
+            double lookDy = p.hotY - (p.y - 44.0 * p.scale);
+            bool cursorRecent = (now - lastMoveMs) < 2800.0;
+            CGImageRef skinImg = spritePack.stepAndGetFrame(p, dt, now, isDragPose, hopOffY,
+                                                            lookDx, lookDy, cursorRecent);
             if (skinImg) {
                 double skinDip = static_cast<double>(spritePack.boxDip());
                 double skinIdealX = std::round(p.x) - skinDip * 0.5;
@@ -2475,6 +2563,7 @@ struct MacApp {
             fsTimer = nullptr;
         }
         uninstallInputHooks();
+        stopAssetHotWatchers();
         cursorMgr.shutdown();
         trayMenu.destroy();
         clearPawprints(true);
@@ -3374,12 +3463,21 @@ int runSelfTest() {
                     cat::CatController::FrameOut dummyOut{};
                     dummyOut.state = "walk";
                     dummyOut.scale = 0.78;
-                    dummyOut.pose.root.yaw = -1.2; // facing left -> exercises lazy flip cache
+                    dummyOut.pose.root.yaw = -1.2; // facing left -> exercises lazy flip or native run_left
                     CGImageRef walkFr = okLoad ? sp.stepAndGetFrame(dummyOut, 0.016, 100.0, false, hopY) : nullptr;
-                    char sbuf[144];
-                    std::snprintf(sbuf, sizeof(sbuf), "Skin '%s' tight load & step (%zu clips, %zux%zu Retina)",
-                                  sk.id.c_str(), sp.loadedClipNames().size(), expectPx, expectPx);
-                    check(okLoad && okFrame && walkFr != nullptr, sbuf);
+                    bool okLook = true;
+                    if (okLoad && sp.hasLook16()) {
+                        cat::CatController::FrameOut idleOut{};
+                        idleOut.state = "idle";
+                        idleOut.scale = 0.78;
+                        CGImageRef lkFr = sp.stepAndGetFrame(idleOut, 0.016, 100.0, false, hopY, 80.0, -60.0, true);
+                        okLook = (lkFr != nullptr && CGImageGetWidth(lkFr) == expectPx);
+                    }
+                    char sbuf[180];
+                    std::snprintf(sbuf, sizeof(sbuf), "Skin '%s' tight load & step (%zu clips%s, %zux%zu Retina)",
+                                  sk.id.c_str(), sp.loadedClipNames().size(),
+                                  sp.hasLook16() ? "+16dir" : "", expectPx, expectPx);
+                    check(okLoad && okFrame && walkFr != nullptr && okLook, sbuf);
                     sp.unload();
                 }
                 CGColorSpaceRelease(scs);
@@ -4045,6 +4143,7 @@ int main(int argc, const char* argv[]) {
         }
         app.cursorMgr.init(app.hideFromCapture);
         app.applyCaptureVisibility();
+        app.startAssetHotWatchers();
         app.lastGenPbCount = catmac::getGeneralPasteboardChangeCount();
 
         // Native macOS Menu Bar status item + cascading NSMenu

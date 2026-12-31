@@ -231,9 +231,9 @@ static NSMenuItem* makeSubmenu(NSString* title, NSArray<NSMenuItem*>* children) 
                                       catmac::CMD_OPEN_MODELS_DIR, self, NO)];
 
         [charItems addObject:[NSMenuItem separatorItem]];
-        [charItems addObject:makeSectionHeader(en ? @"2D Character Skins (GIF / PNG)" : @"2D 动画角色（GIF / PNG）")];
+        [charItems addObject:makeSectionHeader(en ? @"2D / Codex Pet Skins" : @"2D / Codex Pet 动画角色")];
         if (st.skins.empty()) {
-            [charItems addObject:makeItem(en ? @"Drop GIF/PNG folder into Skins…" : @"将 GIF/PNG 文件夹放入角色目录…",
+            [charItems addObject:makeItem(en ? @"Drop Codex Pet or GIF/PNG into Skins…" : @"将 Codex Pet 或 GIF/PNG 放入角色目录…",
                                           0, self, NO, NO)];
         } else {
             for (size_t i = 0; i < st.skins.size(); ++i) {
